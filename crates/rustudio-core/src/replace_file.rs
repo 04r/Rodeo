@@ -39,7 +39,8 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         if std::fs::rename(&temp, path).is_err() {
             // (Windows: another program has the file open.)
-            std::fs::write(path, bytes)
+            std::fs::File::create(path)
+                .and_then(|f| write_all_synced(f, bytes))
                 .map_err(|e| io::Error::new(e.kind(), format!("{e}. The new version is in {}", temp.display())))?;
             let _ = std::fs::remove_file(&temp);
         }
@@ -56,10 +57,16 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn create_beside(path: &Path) -> io::Result<(std::path::PathBuf, std::fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_file_name(format!(".rustudio-save-{}-{n}.tmp", std::process::id()));
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-    Ok((temp, file))
+    for _ in 0..32 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".rustudio-save-{}-{n}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate temporary save file"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
