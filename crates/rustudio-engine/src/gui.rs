@@ -50,6 +50,8 @@ mod canvas_gpu;
 mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
+#[path = "gui_names.rs"]
+mod names;
 
 /// Fast map type for GUI layout readbacks (`AbsolutePosition`/`AbsoluteSize`/etc.).
 pub type GuiLayoutMap = rustc_hash::FxHashMap<Ref, GuiBox>;
@@ -1612,6 +1614,9 @@ pub struct Gui {
     /// nameplates and health bars.
     humanoid_roots: Vec<Ref>,
     humanoid_roots_set: HashSet<Ref>,
+    /// Which overhead names are in the camera's sight (gui_names.rs); None
+    /// until a view casts for them, and then no name is hidden.
+    name_sight: Option<names::NameSight>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
     /// Projected 2D screen bounding boxes of visible adornments drawn this
@@ -1795,6 +1800,17 @@ pub struct DrawIn<'a> {
     pub fixed_step: bool,
     /// Which GUIs: the view's (above), or the edit DataModel's plugin GUIs.
     pub roots: Roots,
+}
+
+/// A tool on the native Backpack hotbar (`Gui::draw_hotbar`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HotbarSlot {
+    pub name: String,
+    /// Tool.TextureId.
+    pub texture: String,
+    /// Tool.ToolTip.
+    pub tip: String,
+    pub equipped: bool,
 }
 
 /// The GUIs a `Gui` draws.
@@ -5193,6 +5209,32 @@ impl Gui {
         Some(std::mem::take(&mut self.layout_delta))
     }
 
+    /// The tooltip of a native hotbar slot, as BackpackScript.lua draws it:
+    /// the tool's ToolTip, SourceSans 14 white on Color3(0.4, 0.4, 0.4), 16 px
+    /// high (TOOLTIP_HEIGHT), 6 px wider than its text (TOOLTIP_BUFFER) and
+    /// 25 px above the slot's top (TOOLTIP_OFFSET). An empty one shows nothing.
+    pub fn draw_hotbar_tip(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        store: &mut AssetStore,
+        slot: Rect,
+        tip: &str,
+    ) {
+        if tip.is_empty() {
+            return;
+        }
+        let font = self.core_font(ctx, store, "SourceSans", 14.0);
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(tip.to_string(), font, Color32::WHITE));
+        let width = galley.size().x + 6.0;
+        let bar = Rect::from_min_size(
+            Pos2::new(slot.center().x - width / 2.0, slot.min.y - 25.0),
+            egui::vec2(width, 16.0),
+        );
+        painter.rect_filled(bar, 0.0, Color32::from_rgb(102, 102, 102));
+        painter.galley(Pos2::new(bar.min.x + 3.0, bar.min.y), galley, Color32::WHITE);
+    }
+
     /// The Backpack hotbar as Roblox's CoreScript draws it (Studio 0.744
     /// ExtraContent/scripts/CoreScripts/Modules/BackpackScript.lua): ICON_SIZE
     /// 60 slots ICON_BUFFER 5 apart, centred in a 70 px bar on the bottom
@@ -5228,7 +5270,7 @@ impl Gui {
     /// wrapped) only when TextureId is empty; the slot number (SourceSans 14
     /// in a 15 % box at the top left); the equipped slot's four edge frames,
     /// SLOT_EQUIP_THICKNESS 0.1 of the slot, SLOT_EQUIP_COLOR 90,142,233, over
-    /// the number. Slots are (name, TextureId, equipped); returns their rects.
+    /// the number. Returns the slots' rects.
     pub fn draw_hotbar(
         &mut self,
         ctx: &egui::Context,
@@ -5236,11 +5278,11 @@ impl Gui {
         store: &mut AssetStore,
         doc_dir: Option<&std::path::Path>,
         view: Rect,
-        slots: &[(String, String, bool)],
+        slots: &[HotbarSlot],
     ) -> Vec<Rect> {
         const ICON: f32 = 60.0;
         let rects = Self::hotbar_rects(view, slots.len());
-        for (i, ((name, texture, equipped), &r)) in slots.iter().zip(&rects).enumerate() {
+        for (i, (HotbarSlot { name, texture, equipped, .. }, &r)) in slots.iter().zip(&rects).enumerate() {
             painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(31, 31, 31, 128));
             let icon = (!texture.is_empty())
                 .then(|| self.texture(ctx, store, doc_dir, texture))

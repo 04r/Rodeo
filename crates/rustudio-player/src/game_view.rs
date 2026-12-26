@@ -1505,7 +1505,7 @@ impl Game {
                                 view: [rect.width(), rect.height()],
                                 side: rustudio_engine::runtime::Side::Client,
                             };
-                            win.pending_input.pointer = Some(ptr);
+                            win.pending_input.pointer = Some(if over_gui { ptr.covered() } else { ptr });
                             let dragged = decidedly_dragging
                                 || press_origin.is_some_and(|orig| orig.distance(pos) > 6.0);
                             if !pressed && was_held && !over_gui && !dragged {
@@ -4627,7 +4627,7 @@ impl Game {
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
             let studio = self.play_game_input() && self.studio_tool_active(None);
-            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
+            let Game { doc, scene, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
             // (RUSTUDIO_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
@@ -4641,6 +4641,9 @@ impl Game {
                 gui.topbar_chat = Some(topbar_chat);
                 gui.topbar_inset = topbar_inset;
                 gui.sync_roots(doc);
+                if playing {
+                    gui.sight_names(doc, scene, cam.pos);
+                }
                 gui.draw(
                     &ctx,
                     &gui_painter,
@@ -4700,10 +4703,13 @@ impl Game {
                     )
                 };
                 if let (Some(id), Some(at)) = (image, at) {
-                    if gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                        && !locked_center
-                    {
+                    let drawn = gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at);
+                    if drawn && !locked_center {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
+                    } else if !drawn && locked_center {
+                        // (the system cursor is hidden: an image that isn't
+                        // there leaves Roblox's arrow, not nothing)
+                        gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), rustudio_engine::mouse_lock::LOCKED_ARROW, at);
                     }
                 }
             }
@@ -7913,6 +7919,7 @@ impl Game {
                     let layer = painter.layer_id();
                     let shapes_from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                     win.gui.sync_roots(&mut win.doc);
+                    win.gui.sight_names(&win.doc, &win.scene, win.cam.pos);
                     win.gui.draw(
                         &ctx,
                         &gui_painter,
@@ -8030,10 +8037,11 @@ impl Game {
                         )
                     };
                     if let (Some(id), Some(at)) = (image, at) {
-                        if win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                            && !lock_center_held
-                        {
+                        let drawn = win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at);
+                        if drawn && !lock_center_held {
                             ctx.set_cursor_icon(egui::CursorIcon::None);
+                        } else if !drawn && lock_center_held {
+                            win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), rustudio_engine::mouse_lock::LOCKED_ARROW, at);
                         }
                     }
                 }
@@ -8381,6 +8389,9 @@ impl Game {
                             if interact.clicked() && hotbar_mouse_drag.is_none() {
                                 slots.push(n);
                             }
+                            if interact.hovered() && hotbar_mouse_drag.is_none() && !use_multi_touch {
+                                win.gui.draw_hotbar_tip(&ctx, &painter, assets, r, &info[n].tip);
+                            }
                         }
                         if let Some(from) = *hotbar_mouse_drag {
                             if ctx.input(|i| !i.pointer.primary_down()) {
@@ -8628,7 +8639,11 @@ impl Game {
                 release_client_buttons(win);
             }
             if focused {
-                win.pending_input.pointer = pointer;
+                win.pending_input.pointer = if over_gui {
+                    pointer.map(crate::play::game::Pointer::covered)
+                } else {
+                    pointer
+                };
                 let suppress_raw_mouse = use_multi_touch && !vm_active;
                 let already_captured_buttons = win.pre_captured_buttons_frame == self.frame_no;
                 if !suppress_raw_mouse && !already_captured_buttons {
@@ -8709,7 +8724,8 @@ impl Game {
                         }
                     }
                 }
-                if win.clickable && !over_gui && !lock_center_held && !studio {
+                let image_drawn = ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+                if win.clickable && !over_gui && !lock_center_held && !studio && !image_drawn {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             }

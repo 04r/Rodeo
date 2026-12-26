@@ -5904,7 +5904,7 @@ mod parallel_solo_parity_tests {
         // 2. Guest hotbar shows TestSword, equips slot 0, then activates with LMB.
         let bar = pair.guest_game.play_hotbar();
         assert!(
-            bar.iter().any(|(name, _, _)| name == "TestSword"),
+            bar.iter().any(|slot| slot.name == "TestSword"),
             "guest play_hotbar should list TestSword, got {bar:?}"
         );
         pair.guest_game.play.as_mut().unwrap().game.input.slots.push(0);
