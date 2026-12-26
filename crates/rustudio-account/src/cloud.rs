@@ -325,6 +325,11 @@ pub(crate) fn error_message(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// [`crate::delivery::refusal`] with Roblox's own message, if it gave one.
+fn refusal(status: u16, body: &str) -> String {
+    crate::delivery::refusal(status, body, error_message(body))
+}
+
 const BASEPLATE_TEMPLATE_ID: u64 = 95206881;
 
 /// The new universe ID, its start place ID, and why its name or description
@@ -444,8 +449,7 @@ fn write_json(
         .send_csrf(method, url, "application/json", payload.to_string().as_bytes())
         .map_err(|e| Error::new(format!("{action} failed: {e}")))?;
     if !(200..300).contains(&status) {
-        let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
-        return Err(Error::new(format!("{action} returned HTTP {status}{why}")));
+        return Err(Error::new(format!("{action} returned {}", refusal(status, &text))));
     }
     Ok(text)
 }
@@ -1433,8 +1437,7 @@ fn upload_asset_inner_with_params(
         if (200..300).contains(&status) {
             return Ok(body);
         }
-        let detail = error_message(&body).unwrap_or(body);
-        Err(error(format!("HTTP {status}: {}", detail.trim())))
+        Err(error(refusal(status, &body)))
     };
     let initial = if req.bytes.len() > multipart_threshold {
         asset_upload::multipart_upload_chunks_with_params(
@@ -1537,8 +1540,7 @@ pub(crate) fn upload_place(
         if (200..300).contains(&status) {
             return Ok(body);
         }
-        let detail = error_message(&body).unwrap_or(body);
-        Err(error(format!("HTTP {status}: {}", detail.trim())))
+        Err(error(refusal(status, &body)))
     };
     let url = format!("{apis}{ASSETS_PATH}/{place_id}");
     let initial = if bytes.len() > asset_upload::MULTIPART_THRESHOLD {
@@ -2372,6 +2374,37 @@ mod tests {
             let error = api(&s, None).upload_place(28220420, 95206881, b"place", false, VersionType::Published).unwrap_err();
             assert!(error.0.contains(expected), "{error}");
             assert_eq!(s.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_refusal_says_what_happened_and_never_shows_a_web_page() {
+        let page = "<!DOCTYPE html><html><head><title>413</title></head><body>nginx</body></html>";
+        for (status, body, expected) in [
+            (401, "", "Sign in again"),
+            (401, r#"{"errors":[{"message":"User is not authenticated"}]}"#, "User is not authenticated. Sign in again"),
+            (403, "{}", "isn't allowed"),
+            (404, "{}", "can't find"),
+            (409, "", "another change"),
+            (413, page, "too large"),
+            (429, "", "wait a minute"),
+            (500, page, "try again later"),
+            (503, page, "try again later"),
+            (418, page, "didn't say why"),
+            (400, "Name is too long", "Name is too long"),
+            (400, r#"{"errors":[{"message":"Asset name is moderated."}]}"#, "Asset name is moderated."),
+        ] {
+            let server = MockServer::start(Arc::new(move |_| MockReply::json(status, body))).unwrap();
+            let a = api(&server, None);
+            for error in [
+                a.upload_place(28220420, 95206881, b"place", false, VersionType::Published).unwrap_err(),
+                a.upload_asset("Decal", "Leaf", "", None, "leaf.png", "image/png", b"1234").unwrap_err(),
+                a.create_place(42, "Lobby").unwrap_err(),
+            ] {
+                assert!(error.0.contains(&format!("HTTP {status}")), "{error}");
+                assert!(error.0.contains(expected), "{status}: {error}");
+                assert!(!error.0.contains('<') && !error.0.contains('{'), "{error}");
+            }
         }
     }
 

@@ -1191,8 +1191,8 @@ pub mod web_http {
                     }
                     Ok(r) => {
                         let text = r.text();
-                        let detail = roblox_error(&text).unwrap_or(text);
-                        return Err(Error(format!("{action}: HTTP {}: {}", r.status, detail.trim())));
+                        let why = crate::delivery::refusal(r.status, &text, roblox_error(&text));
+                        return Err(Error(format!("{action}: {why}")));
                     }
                     Err(_) if retry < 4 => {
                         sleep_ms(500 * (1u32 << retry)).await;
@@ -2297,12 +2297,8 @@ pub mod cloud {
             if (200..300).contains(&status) {
                 return Ok(text);
             }
-            let detail = web_http::roblox_error(&text).unwrap_or_else(|| text.trim().to_string());
-            if detail.is_empty() {
-                Err(Error(format!("{action} failed (HTTP {status})")))
-            } else {
-                Err(Error(format!("{action} failed (HTTP {status}): {detail}")))
-            }
+            let why = crate::delivery::refusal(status, &text, web_http::roblox_error(&text));
+            Err(Error(format!("{action} returned {why}")))
         }
 
         async fn develop_pages_async(&self, base_url: &str, what: &str) -> Result<Vec<Value>> {
@@ -2657,11 +2653,8 @@ pub mod cloud {
                 .send_csrf_async("PATCH", &url, &content_type, &body)
                 .await?;
             if !(200..300).contains(&status) {
-                let detail = web_http::roblox_error(&text).unwrap_or(text);
-                return Err(Error(format!(
-                    "Place Publishing: HTTP {status}: {}",
-                    detail.trim()
-                )));
+                let why = crate::delivery::refusal(status, &text, web_http::roblox_error(&text));
+                return Err(Error(format!("Place Publishing: {why}")));
             }
             let cookie = self.session.cookie_value();
             let op = web_http::wait_for_operation_async(
@@ -2859,11 +2852,8 @@ pub mod cloud {
                     continue;
                 }
                 if !(200..300).contains(&status) {
-                    let detail = web_http::roblox_error(&text).unwrap_or(text);
-                    return Err(Error(format!(
-                        "Asset upload: HTTP {status}: {}",
-                        detail.trim()
-                    )));
+                    let why = crate::delivery::refusal(status, &text, web_http::roblox_error(&text));
+                    return Err(Error(format!("Asset upload: {why}")));
                 }
                 initial = Some(text);
                 break;
