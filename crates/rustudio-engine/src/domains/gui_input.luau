@@ -668,14 +668,15 @@ end
 local function selectable(o)
     return isa(o, "GuiObject") and o.Selectable and shown(o) and o.AbsoluteSize.X > 0 and o.AbsoluteSize.Y > 0
 end
--- The first selectable object under `parent`, top-most then left-most.
+-- The first selectable object under `parent`: the lowest SelectionOrder
+-- (Roblox's docs), then top-most, then left-most (an estimate for equals).
 local function first_selectable(parent)
-    local best, by, bx
+    local best, bo, by, bx
     for _, d in parent:GetDescendants() do
         if selectable(d) then
-            local p = d.AbsolutePosition
-            if not best or p.Y < by or (p.Y == by and p.X < bx) then
-                best, by, bx = d, p.Y, p.X
+            local p, o = d.AbsolutePosition, d.SelectionOrder
+            if not best or o < bo or (o == bo and (p.Y < by or (p.Y == by and p.X < bx))) then
+                best, bo, by, bx = d, o, p.Y, p.X
             end
         end
     end

@@ -6588,7 +6588,14 @@ impl Gui {
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
                 } else if auto_select {
-                    let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
+                    // The lowest SelectionOrder starts (Roblox's docs), the
+                    // first drawn of equal ones.
+                    let order = |h: &&Hit| match doc.prop(h.r, "SelectionOrder") {
+                        Some(Variant::Int32(n)) => i64::from(n),
+                        Some(Variant::Int64(n)) => n,
+                        _ => 0,
+                    };
+                    let found = self.hit_iter().filter(|h| is_selectable(h)).min_by_key(order).map(|h| h.r);
                     if let Some(hr) = found {
                         sh.selection_visible = true;
                         drop(sh);
@@ -10827,6 +10834,77 @@ mod image_waiter_tests {
         // What a script selected can still be left.
         assert_eq!(navigated(off, true, false, true), Some("nothing"));
         assert_eq!(rustudio_core::doc::class_default("GuiService", "GuiNavigationEnabled"), Some(Variant::Bool(true)));
+    }
+
+    /// The Select button starts at the lowest SelectionOrder, and at the
+    /// first object of equal ones.
+    #[test]
+    fn selection_order_decides_where_navigation_starts() {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let [a, b, c] = ["a", "b", "c"].map(|n| doc.insert(pg, InstanceBuilder::new("TextButton").with_name(n)));
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let start = |doc: &Document| {
+            let mut gui = Gui::default();
+            for (i, r) in [a, b, c].into_iter().enumerate() {
+                let y = i as f32 * 30.0;
+                gui.hits.push(make_button_hit(r, Pos2::new(0.0, y), Pos2::new(50.0, y + 20.0)));
+            }
+            gui.navigate_gamepad(doc, None, false, false, true);
+            gui.events.iter().find_map(|e| match e {
+                GuiEvent::Select(r) => *r,
+                _ => None,
+            })
+        };
+        assert_eq!(start(&doc), Some(a), "all 0: the first");
+        for r in [b, c] {
+            doc.set_prop_live(r, rbx_dom_weak::ustr("SelectionOrder"), Variant::Int32(-1));
+        }
+        assert_eq!(start(&doc), Some(b), "the lowest, the first of two");
+    }
+
+    /// GuiService:Select picks the lowest SelectionOrder below its argument,
+    /// and the top-left object of equal ones.
+    #[test]
+    fn gui_service_select_follows_selection_order() {
+        use crate::runtime::{RunMode, Runtime, World};
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let me = d.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let pg = d.insert(me, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let screen = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Screen"));
+        for (n, y) in [("Low", 60), ("Top", 0), ("Middle", 30)] {
+            let at = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+            let button = InstanceBuilder::new("TextButton").with_name(n);
+            d.insert(screen, button.with_property("Position", at(0, y)).with_property("Size", at(50, 20)));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = crate::runtime::Side::Client; // (a server's GUIs have no size)
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let picked = |code: &str| -> String {
+            let select = r#"
+                local gui, screen = game:GetService("GuiService"), game:GetService("Players").Me.PlayerGui.Screen
+                gui.SelectedObject = nil
+                gui:Select(screen)
+                return gui.SelectedObject.Name
+            "#;
+            rt.lua.load(format!("do local screen = game:GetService('Players').Me.PlayerGui.Screen {code} end {select}")).eval().unwrap()
+        };
+        assert_eq!(picked(""), "Top");
+        assert_eq!(picked("screen.Low.SelectionOrder = -1"), "Low");
+        assert_eq!(picked("screen.Middle.SelectionOrder = -1"), "Middle", "the upper of two equal ones");
     }
 
     /// GuiService.AutoSelectGuiEnabled off: the Select button selects nothing
