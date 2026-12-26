@@ -7966,8 +7966,8 @@ impl Game {
             }
             // The cursor image: UserInputService.MouseIcon wins over the
             // PlayerMouse's Icon (Roblox); "" means the system arrow. A
-            // detector under the mouse wins over both (its docs: the icon
-            // "to display when the mouse is hovered").
+            // detector under the mouse or being dragged wins over both
+            // (its docs: the icon "to display when the mouse is hovered").
             let content = |r: Ref, name: &str| match cd.prop(r, name) {
                 Some(Variant::String(t)) => Some(t),
                 Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),

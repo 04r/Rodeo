@@ -291,7 +291,7 @@ pub struct GameState {
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
-    /// The cursor image of the detector under the mouse.
+    /// The cursor image of the detector under the mouse or being dragged.
     pub(super) detector_icon: Option<String>,
     equipped: Option<Equipped>,
     active_server_tool: Option<Ref>,
@@ -1314,14 +1314,19 @@ fn click_see_through(d: &Document, part: Ref) -> bool {
     f32_prop(d, part, "Transparency", 0.0) > mech::CLICK_SEE_THROUGH && click_detector_in(d, part).is_none()
 }
 
+/// Studio's own DragDetector cursors (content/textures/Cursors/DragDetector),
+/// for the "default icon" of a blank CursorIcon / ActivatedCursorIcon.
+const DRAG_HOVER_CURSOR: &str = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png";
+const DRAG_ACTIVE_CURSOR: &str = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png";
+
 fn cursor_property(d: &Document, detector: Ref, name: &str) -> Option<String> {
     rustudio_render::scene::content_string(d.prop(detector, name)).filter(|id| !id.trim().is_empty())
 }
 
 /// The cursor image over `part`, met at `hit`, for a character at `root`:
-/// the CursorIcon of the deepest ClickDetector above it (the first of
-/// siblings), when it is in reach. None leaves the cursor as it is: a blank
-/// icon's default is the system's hand.
+/// the CursorIcon of the deepest ClickDetector or DragDetector above it (the
+/// first of siblings), when that one is on and in reach. None leaves the
+/// cursor as it is; a blank ClickDetector's default is the system's hand.
 fn hover_icon(d: &Document, part: Ref, hit: Vec3, root: Option<Vec3>) -> Option<String> {
     let ws = d.workspace()?;
     let mut at = part;
@@ -1331,6 +1336,13 @@ fn hover_icon(d: &Document, part: Ref, hit: Vec3, root: Option<Vec3>) -> Option<
             let Some(class) = d.class_of(c) else { continue };
             if class == "ClickDetector" {
                 return cursor_property(d, c, "CursorIcon").filter(|_| reach_in(d, c, hit, root));
+            }
+            if class == "DragDetector" {
+                // A drag measures its reach to the part's middle (play_drag.rs).
+                let middle = rustudio_render::scene::xform_of(d, part).map_or(hit, |x| x.pos);
+                let on = !matches!(d.prop(c, "Enabled"), Some(Variant::Bool(false)));
+                return (on && reach_in(d, c, middle, root))
+                    .then(|| cursor_property(d, c, "CursorIcon").unwrap_or_else(|| DRAG_HOVER_CURSOR.into()));
             }
         }
         at = inst.parent();
@@ -1385,11 +1397,17 @@ impl Game {
         None
     }
 
-    /// The CursorIcon of the detector under the mouse. The client's DataModel
-    /// is read, where its scripts set it.
+    /// The cursor image a detector asks for: ActivatedCursorIcon while one is
+    /// dragged, else the CursorIcon of the one under the mouse. The client's
+    /// DataModel is read, where its scripts set them.
     fn detector_cursor(&self) -> Option<String> {
         let s = self.play.as_ref()?;
         let client = s.other_doc.as_ref();
+        if let Some(det) = super::drag_input::active_detector() {
+            let copy = client.and_then(|cd| Some((cd, *s.map.s2c.get(&det)?)));
+            let (d, det) = copy.unwrap_or((&self.doc, det));
+            return Some(cursor_property(d, det, "ActivatedCursorIcon").unwrap_or_else(|| DRAG_ACTIVE_CURSOR.into()));
+        }
         let p = s.game.last_pointer?;
         let (part, at) = p.click?;
         let d = if p.side == Side::Client { client.unwrap_or(&self.doc) } else { &self.doc };
@@ -6336,7 +6354,8 @@ mod click_tests {
         assert!(!click_see_through(&d, clickable), "a Transparency 1 part with a ClickDetector is clicked");
     }
 
-    /// The deepest detector's icon, within its reach.
+    /// The deepest detector's icon, within its reach, and a DragDetector's
+    /// own default when it names none.
     #[test]
     fn a_detector_shows_its_cursor_icon_in_reach() {
         use rbx_dom_weak::types::{Content, ContentId};
@@ -6351,10 +6370,13 @@ mod click_tests {
         d.set_prop_live(outer, ustr("CursorIcon"), Variant::ContentId(ContentId::from("rbxassetid://1".to_string())));
         assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://1"));
         assert_eq!(icon(&d, far), None, "out of MaxActivationDistance");
-        let inner = detector(&mut d, p, 32.0);
-        assert_eq!(icon(&d, near), None, "the deepest detector decides");
-        d.set_prop_live(inner, ustr("CursorIconContent"), Variant::Content(Content::from_uri("rbxassetid://2")));
+        let drag = d.dom.insert(p, InstanceBuilder::new("DragDetector").with_property("MaxActivationDistance", 32.0f32));
+        assert_eq!(icon(&d, near).as_deref(), Some(DRAG_HOVER_CURSOR), "the deepest detector decides");
+        d.set_prop_live(drag, ustr("CursorIconContent"), Variant::Content(Content::from_uri("rbxassetid://2")));
         assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://2"), "CursorIconContent is the same icon");
+        assert_eq!(icon(&d, far), None);
+        d.set_prop_live(drag, ustr("Enabled"), Variant::Bool(false));
+        assert_eq!(icon(&d, near), None, "a DragDetector that is off shows nothing");
     }
 
     /// The order of the cursor's sources: a detector in reach, then
