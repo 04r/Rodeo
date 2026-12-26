@@ -32,6 +32,18 @@ pub struct Pointer {
     pub side: Side,
 }
 
+impl Pointer {
+    /// The same pointer over a GUI: whoever resolves its ray later (the
+    /// gameplay worker) leaves it without a ClickDetector.
+    pub(crate) fn covered(self) -> Self {
+        Self { click: Some((Ref::none(), self.origin)), ..self }
+    }
+
+    fn is_covered(&self) -> bool {
+        self.click.is_some_and(|(r, _)| r.is_none())
+    }
+}
+
 /// Input the viewport collected for the next play tick.
 #[derive(Default)]
 pub struct PlayInput {
@@ -279,6 +291,8 @@ pub struct GameState {
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
+    /// The cursor image of the detector under the mouse.
+    pub(super) detector_icon: Option<String>,
     equipped: Option<Equipped>,
     active_server_tool: Option<Ref>,
     active_client_tool: Option<Ref>,
@@ -1300,6 +1314,30 @@ fn click_see_through(d: &Document, part: Ref) -> bool {
     f32_prop(d, part, "Transparency", 0.0) > mech::CLICK_SEE_THROUGH && click_detector_in(d, part).is_none()
 }
 
+fn cursor_property(d: &Document, detector: Ref, name: &str) -> Option<String> {
+    rustudio_render::scene::content_string(d.prop(detector, name)).filter(|id| !id.trim().is_empty())
+}
+
+/// The cursor image over `part`, met at `hit`, for a character at `root`:
+/// the CursorIcon of the deepest ClickDetector above it (the first of
+/// siblings), when it is in reach. None leaves the cursor as it is: a blank
+/// icon's default is the system's hand.
+fn hover_icon(d: &Document, part: Ref, hit: Vec3, root: Option<Vec3>) -> Option<String> {
+    let ws = d.workspace()?;
+    let mut at = part;
+    while at.is_some() && at != ws {
+        let inst = d.dom.get_by_ref(at)?;
+        for &c in inst.children() {
+            let Some(class) = d.class_of(c) else { continue };
+            if class == "ClickDetector" {
+                return cursor_property(d, c, "CursorIcon").filter(|_| reach_in(d, c, hit, root));
+            }
+        }
+        at = inst.parent();
+    }
+    None
+}
+
 fn click_detector_in(d: &Document, part: Ref) -> Option<Ref> {
     {
         let ws = d.workspace()?;
@@ -1345,6 +1383,17 @@ impl Game {
             return rustudio_render::scene::xform_of(cd, root).map(|xf| xf.pos);
         }
         None
+    }
+
+    /// The CursorIcon of the detector under the mouse. The client's DataModel
+    /// is read, where its scripts set it.
+    fn detector_cursor(&self) -> Option<String> {
+        let s = self.play.as_ref()?;
+        let client = s.other_doc.as_ref();
+        let p = s.game.last_pointer?;
+        let (part, at) = p.click?;
+        let d = if p.side == Side::Client { client.unwrap_or(&self.doc) } else { &self.doc };
+        hover_icon(d, part, at, self.character_pos())
     }
 
     fn in_reach(&self, detector: Ref, hit: Vec3) -> bool {
@@ -1540,6 +1589,10 @@ impl Game {
 
         // DragDetectors
         self.guest_drag_detectors(&input.buttons, out_actions);
+        let icon = self.detector_cursor();
+        if let Some(s) = self.play.as_mut() {
+            s.game.detector_icon = icon;
+        }
 
         // Hotbar reorder
         for (from, to) in input.slot_moves {
@@ -1920,6 +1973,10 @@ impl Game {
 
         // DragDetector drags (play_drag.rs).
         self.drag_detectors(&input.buttons);
+        let icon = self.detector_cursor();
+        if let Some(s) = self.play.as_mut() {
+            s.game.detector_icon = icon;
+        }
 
         for (from, to) in input.slot_moves {
             if let Some(s) = self.play.as_mut() {
@@ -5463,10 +5520,7 @@ impl Game {
             }
             if !menu {
                 s.game.input.pointer = if over_gui && !touch_pointer_override {
-                    pointer.map(|mut p| {
-                        p.click = None;
-                        p
-                    })
+                    pointer.map(Pointer::covered)
                 } else {
                     pointer
                 };
@@ -5478,7 +5532,8 @@ impl Game {
             s.game.input.slots.extend(slots);
             s.game.input.slot_moves.extend(slot_moves);
             s.game.input.drop_tool |= drop_tool;
-            if s.game.clickable && !menu && !over_gui && !studio {
+            let image_drawn = ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+            if s.game.clickable && !menu && !over_gui && !studio && !image_drawn {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
@@ -5590,7 +5645,11 @@ impl Game {
             Some((r, t)) if hit.is_none_or(|(_, at)| (at - ray.origin).length() > t) => Some((r, ray.at(t))),
             _ => hit,
         };
-        pointer.click = near(self.click_pick(pointer.side, &ray, pointer.hit));
+        pointer.click = if pointer.is_covered() {
+            None
+        } else {
+            near(self.click_pick(pointer.side, &ray, pointer.hit))
+        };
         pointer.hit = near(pointer.hit);
         pointer
     }
@@ -6275,6 +6334,84 @@ mod click_tests {
         assert!(click_see_through(&d, clear));
         assert!(click_see_through(&d, invisible));
         assert!(!click_see_through(&d, clickable), "a Transparency 1 part with a ClickDetector is clicked");
+    }
+
+    /// The deepest detector's icon, within its reach.
+    #[test]
+    fn a_detector_shows_its_cursor_icon_in_reach() {
+        use rbx_dom_weak::types::{Content, ContentId};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let p = part(&mut d, model, 0.0);
+        let outer = detector(&mut d, model, 32.0);
+        let (near, far) = (Some(Vec3::ZERO), Some(Vec3::X * 40.0));
+        let icon = |d: &Document, root| hover_icon(d, p, Vec3::ZERO, root);
+        assert_eq!(icon(&d, near), None, "a blank icon leaves the cursor as it is");
+        d.set_prop_live(outer, ustr("CursorIcon"), Variant::ContentId(ContentId::from("rbxassetid://1".to_string())));
+        assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://1"));
+        assert_eq!(icon(&d, far), None, "out of MaxActivationDistance");
+        let inner = detector(&mut d, p, 32.0);
+        assert_eq!(icon(&d, near), None, "the deepest detector decides");
+        d.set_prop_live(inner, ustr("CursorIconContent"), Variant::Content(Content::from_uri("rbxassetid://2")));
+        assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://2"), "CursorIconContent is the same icon");
+    }
+
+    /// The order of the cursor's sources: a detector in reach, then
+    /// UserInputService.MouseIcon, then Mouse.Icon; no detector through a GUI.
+    #[test]
+    fn a_detector_icon_wins_over_the_mouse_icons() {
+        let mut game = Game::new(None);
+        game.show_core_gui = false;
+        let ws = game.doc.workspace().unwrap();
+        let part = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+        game.doc.dom.insert(
+            part,
+            InstanceBuilder::new("ClickDetector")
+                .with_property("MaxActivationDistance", 1000.0f32)
+                .with_property("CursorIcon", rbx_dom_weak::types::ContentId::from("rbxassetid://1".to_string())),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // (Play works on a copy: its refs, on the side in front)
+        let side = game.play.as_ref().unwrap().showing;
+        let ws = game.doc.workspace().unwrap();
+        let target = game.doc.find_named(ws, "Target").expect("the part in Play");
+        let mut shown = |code: &str, click: Option<Ref>| {
+            assert_eq!(game.run_luau(Side::Client, code), None);
+            let s = game.play.as_mut().unwrap();
+            s.game.input.pointer = Some(Pointer {
+                origin: Vec3::ZERO,
+                dir: Vec3::NEG_Z,
+                hit: None,
+                click: click.map(|r| (r, Vec3::ZERO)),
+                xy: [0.0; 2],
+                view: [800.0, 600.0],
+                side,
+            });
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.play.as_ref().unwrap().cursor_image.clone().unwrap_or_default()
+        };
+        let mouse = r#"game:GetService("Players").LocalPlayer:GetMouse().Icon = "rbxassetid://3""#;
+        let uis = r#"game:GetService("UserInputService").MouseIcon = "rbxassetid://2""#;
+        assert_eq!(shown(mouse, None), "rbxassetid://3");
+        assert_eq!(shown(uis, None), "rbxassetid://2", "MouseIcon over Mouse.Icon");
+        assert_eq!(shown("", Some(target)), "rbxassetid://1", "the detector over both");
+        assert_eq!(shown("", None), "rbxassetid://2", "back once it is left");
+        let pointer = Pointer {
+            origin: Vec3::Y * 100.0,
+            dir: Vec3::NEG_Y,
+            hit: None,
+            click: None,
+            xy: [0.0; 2],
+            view: [800.0, 600.0],
+            side: Side::Client,
+        };
+        assert!(game.resolve_play_pointer(pointer).click.is_some(), "the baseplate below");
+        assert!(game.resolve_play_pointer(pointer.covered()).click.is_none(), "a GUI covers it");
     }
 
     #[test]

@@ -7965,7 +7965,9 @@ impl Game {
                 );
             }
             // The cursor image: UserInputService.MouseIcon wins over the
-            // PlayerMouse's Icon (Roblox); "" means the system arrow.
+            // PlayerMouse's Icon (Roblox); "" means the system arrow. A
+            // detector under the mouse wins over both (its docs: the icon
+            // "to display when the mouse is hovered").
             let content = |r: Ref, name: &str| match cd.prop(r, name) {
                 Some(Variant::String(t)) => Some(t),
                 Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),
@@ -7982,7 +7984,8 @@ impl Game {
                 .and_then(|c| c.world.as_ref())
                 .map(|w| (w.input.mouse, w.input.tool_mouse))
                 .unwrap_or((None, None));
-            s.cursor_image = uis_icon
+            s.cursor_image = s.game.detector_icon.clone()
+                .or(uis_icon)
                 .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
                 .or_else(|| mouse.and_then(|m| content(m, "Icon")));
         }
