@@ -1027,6 +1027,43 @@ fn has_only_physics_data(inst: &rbx_dom_weak::Instance) -> bool {
     ) && !inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"))
 }
 
+/// The properties of `inst` that hold a Content made of an instance
+/// (`Content.fromObject`).
+fn object_contents(inst: &rbx_dom_weak::Instance) -> impl Iterator<Item = (Ustr, Ref)> + '_ {
+    inst.properties.iter().filter_map(|(key, value)| match value {
+        Variant::Content(content) => Some((*key, content.as_object()?)),
+        _ => None,
+    })
+}
+
+/// Tells in Output which Content values an XML save leaves empty. `lost` has
+/// the instance and the property of each.
+fn report_lost_contents(dom: &WeakDom, lost: &[(Ref, Ustr)]) {
+    const NAMED: usize = 10;
+    let mut names: Vec<String> = Vec::new();
+    for (r, property) in lost.iter().take(NAMED) {
+        let mut path = vec![property.to_string()];
+        let mut cur = dom.get_by_ref(*r);
+        while let Some(inst) = cur.filter(|i| i.referent() != dom.root_ref()) {
+            path.push(inst.name.clone());
+            cur = dom.get_by_ref(inst.parent());
+        }
+        path.reverse();
+        names.push(path.join("."));
+    }
+    let more = match lost.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    crate::studio_content::post(
+        true,
+        format!(
+            "Saved without a reference to an object, which XML files can't hold yet: {}{more}. Save as .rbxl to keep it.",
+            names.join(", ")
+        ),
+    );
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
@@ -1039,6 +1076,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let mut upgrade_unions = Vec::new();
     let mut terrain_physics_grids: Vec<(Ref, Vec<u8>)> = Vec::new();
     let mut texts = Vec::new();
+    let mut objects = Vec::new();
     let mut mesh_sizes = Vec::new();
     let mut constrained_values: Vec<(Ref, Variant)> = Vec::new();
     let dcv_cls = crate::ukey!("DoubleConstrainedValue");
@@ -1153,6 +1191,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                 if !found.is_empty() {
                     texts.push((cur, found));
                 }
+                objects.extend(object_contents(inst).map(|(key, target)| (cur, key, target)));
             } else {
                 if has_only_physics_data(inst) {
                     physics_data.push(cur);
@@ -1178,6 +1217,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         && upgrade_unions.is_empty()
         && terrain_physics_grids.is_empty()
         && texts.is_empty()
+        && objects.is_empty()
         && mesh_sizes.is_empty()
         && constrained_values.is_empty()
     {
@@ -1220,6 +1260,18 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             let empty = rbx_dom_weak::types::SharedString::new(Vec::new());
             inst.properties.insert(crate::ukey!("PhysicalConfigData"), Variant::SharedString(empty));
         }
+    }
+    // A limit: how Roblox writes an instance in a `<Content>` is not known (no
+    // file of Studio's with one was at hand), and rbx_xml panics on it
+    // (`todo!`, 3.0.1). The value is saved empty; a .rbxl has it.
+    for &(r, key, _) in &objects {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.insert(key, Variant::Content(rbx_dom_weak::types::Content::none()));
+        }
+    }
+    let lost: Vec<(Ref, Ustr)> = objects.iter().filter(|o| dom.get_by_ref(o.2).is_some()).map(|o| (o.0, o.1)).collect();
+    if !lost.is_empty() {
+        report_lost_contents(dom, &lost);
     }
     for (r, values) in texts {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
@@ -9271,6 +9323,13 @@ fn normalize_content_inner(raw: &str, allow_uri: bool) -> (String, bool) {
             {
                 return (format!("<url>{}</url>", c.inner), false);
             }
+        }
+        // An object, by what the binary format has: see `serialization_snapshot`.
+        if let Some(c) = children.iter().find(|c| !["null", "url", "uri"].iter().any(|n| c.name.eq_ignore_ascii_case(n))) {
+            crate::studio_content::post(
+                true,
+                format!("Opened with an empty Content where the file has <{}>, which can't be read yet.", c.name),
+            );
         }
         return ("<null></null>".to_string(), false);
     }
