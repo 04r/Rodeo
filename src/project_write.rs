@@ -438,12 +438,7 @@ impl ProjectState {
             with_endings(&(serde_json::to_string_pretty(&j).unwrap_or_default() + "\n"), crlf(&old))
         } else {
             let mut out = Vec::new();
-            let ok = if name.ends_with(".rbxmx") {
-                doc::xml_to_writer(&doc.dom, &[root], &mut out).is_ok()
-            } else {
-                doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
-            };
-            if !ok {
+            if doc::synced_model_to_writer(&doc.dom, root, name.ends_with(".rbxmx"), &mut out).is_err() {
                 return;
             }
             out
@@ -876,5 +871,50 @@ mod tests {
         assert!(text.contains(r#"<float name="Drag">3</float>"#), "{text}");
         assert!(text.contains(r#"<bool name="WarpEnabled">true</bool>"#), "{text}");
         assert!(text.contains(r#"<int name="Count">7</int>"#), "{text}");
+    }
+
+    /// Instances with `Archivable` off are in the file only: an edit beside
+    /// them, or on them, leaves them there.
+    #[test]
+    fn an_edit_in_a_synced_model_keeps_what_is_not_archivable() {
+        for (ext, model) in ["rbxm", "rbxmx"].into_iter().flat_map(|e| ["Folder", "Hidden"].map(|m| (e, m))) {
+            let dir = std::env::temp_dir().join(format!("rustudio-test-arch-{ext}-{model}-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("default.project.json"),
+                r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Fx":{"$path":"src"}}}}"#,
+            )
+            .unwrap();
+            let off = Variant::Bool(false);
+            let mut root = rbx_dom_weak::InstanceBuilder::new("Folder").with_name(model);
+            if model == "Hidden" {
+                root = root.with_property("Archivable", off.clone());
+            }
+            let dom = rbx_dom_weak::WeakDom::new(
+                root.with_child(rbx_dom_weak::InstanceBuilder::new("Part").with_name("Seen"))
+                    .with_child(rbx_dom_weak::InstanceBuilder::new("Part").with_name("Cache").with_property("Archivable", off)),
+            );
+            let mut bytes = Vec::new();
+            if ext == "rbxm" {
+                rbx_binary::to_writer(&mut bytes, &dom, &[dom.root_ref()]).unwrap();
+            } else {
+                rbx_xml::to_writer_default(&mut bytes, &dom, &[dom.root_ref()]).unwrap();
+            }
+            let file = dir.join(format!("src/Kept.{ext}"));
+            std::fs::write(&file, bytes).unwrap();
+
+            let project = dir.join("default.project.json");
+            let (mut doc, mut st) = crate::project_sync::open(&project).unwrap();
+            let seen = doc.dom.descendants().find(|i| i.name == "Seen").unwrap().referent();
+            let clear = rbx_dom_weak::ustr("Transparency");
+            doc.set_props("Transparency", vec![(seen, clear, Variant::Float32(0.5))], None);
+            st.write_back(&mut doc);
+
+            let (doc, _) = crate::project_sync::open(&project).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let of = |name: &str| doc.dom.descendants().find(|i| i.name == name);
+            assert_eq!(of("Seen").unwrap().properties.get(&clear), Some(&Variant::Float32(0.5)), "{ext} {model}");
+            assert!(of("Cache").is_some(), "{ext} {model}: the instance with Archivable off is gone");
+        }
     }
 }

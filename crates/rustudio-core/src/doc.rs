@@ -1027,7 +1027,8 @@ fn has_only_physics_data(inst: &rbx_dom_weak::Instance) -> bool {
     ) && !inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"))
 }
 
-fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
+fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> Option<(WeakDom, Vec<Ref>)> {
+    let kept = |inst: &rbx_dom_weak::Instance| all || is_archivable(inst);
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
     let decal = crate::ukey!("Decal");
@@ -1059,7 +1060,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         let Some(root_inst) = dom.get_by_ref(root) else {
             continue;
         };
-        if !is_archivable(root_inst) {
+        if !kept(root_inst) {
             skipped_roots = true;
             continue;
         }
@@ -1068,7 +1069,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             let Some(inst) = dom.get_by_ref(cur) else {
                 continue;
             };
-            if !is_root && !is_archivable(inst) {
+            if !is_root && !kept(inst) {
                 non_archivable_descendants.push(cur);
                 continue;
             }
@@ -1186,7 +1187,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let keep_roots: Vec<Ref> = refs
         .iter()
         .copied()
-        .filter(|&r| dom.get_by_ref(r).is_some_and(is_archivable))
+        .filter(|&r| dom.get_by_ref(r).is_some_and(kept))
         .collect();
     let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
     let (roots, map) = dom.clone_multiple_into_external_mapped(&keep_roots, &mut clean);
@@ -1374,7 +1375,7 @@ pub fn binary_to_writer<W: std::io::Write>(
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
-    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Lz4)
+    write_binary(writer, dom, refs, rbx_binary::CompressionType::Lz4, false)
 }
 
 /// Same as [`binary_to_writer`], using Zstd chunk compression (as Studio uses
@@ -1384,7 +1385,7 @@ pub fn binary_to_writer_zstd<W: std::io::Write>(
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
-    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
+    write_binary(writer, dom, refs, rbx_binary::CompressionType::Zstd, false)
 }
 
 /// Point-in-time snapshot of a document's saveable subtree for background
@@ -1484,24 +1485,43 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
+    write_xml(dom, refs, out, false)
+}
+
+/// The model file (`.rbxm`, `.rbxmx`) a synced project keeps `root` in. Unlike
+/// a save or an export, which leave out what has `Archivable` off as Studio
+/// does, it writes all of it: the file is where those instances live, and an
+/// edit beside them must not remove them.
+pub fn synced_model_to_writer<W: std::io::Write>(dom: &WeakDom, root: Ref, xml: bool, out: W) -> Result<(), String> {
+    if xml {
+        write_xml(dom, &[root], out, true)
+    } else {
+        write_binary(out, dom, &[root], rbx_binary::CompressionType::Lz4, true).map_err(|e| e.to_string())
+    }
+}
+
+/// `all`: also the instances whose `Archivable` is off.
+fn write_xml<W: std::io::Write>(dom: &WeakDom, refs: &[Ref], out: W, all: bool) -> Result<(), String> {
     // Studio is ahead of the reflection database: what it doesn't know is
     // written as it was read, as the binary writer does, not dropped.
     let options = rbx_xml::EncodeOptions::new()
         .reflection_database(serialize_db())
         .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown);
-    if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
+    if let Some((clean, roots)) = serialization_snapshot(dom, refs, true, all) {
         return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
     rbx_xml::to_writer(out, dom, refs, options).map_err(|e| e.to_string())
 }
 
-fn binary_to_writer_with_compression<W: std::io::Write>(
+/// `all`: also the instances whose `Archivable` is off.
+fn write_binary<W: std::io::Write>(
     writer: W,
     dom: &WeakDom,
     refs: &[Ref],
     compression: rbx_binary::CompressionType,
+    all: bool,
 ) -> Result<(), rbx_binary::EncodeError> {
-    if let Some((clean, roots)) = serialization_snapshot(dom, refs, false) {
+    if let Some((clean, roots)) = serialization_snapshot(dom, refs, false, all) {
         return binary_serializer()
             .compression_type(compression)
             .serialize(writer, &clean, &roots);
