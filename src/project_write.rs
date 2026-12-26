@@ -439,9 +439,9 @@ impl ProjectState {
         } else {
             let mut out = Vec::new();
             let ok = if name.ends_with(".rbxmx") {
-                rbx_xml::to_writer_default(&mut out, &doc.dom, &[root]).is_ok()
+                doc::xml_to_writer(&doc.dom, &[root], &mut out).is_ok()
             } else {
-                rustudio_core::doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
+                doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
             };
             if !ok {
                 return;
@@ -842,4 +842,39 @@ fn to_json_like(v: &serde_json::Value, old: &[u8]) -> Vec<u8> {
         s.push('\n');
     }
     with_endings(&s, crlf(old))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any edit inside a synced `.rbxmx` rewrites the whole file: it keeps the
+    /// properties and classes newer than the reflection database.
+    #[test]
+    fn an_edit_in_a_synced_xml_model_keeps_what_the_database_does_not_know() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-rbxmx-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Fx":{"$path":"src"}}}}"#,
+        )
+        .unwrap();
+        // ParticleEmitter.WarpEnabled is in the API dump, not in the database.
+        let model = r#"<roblox version="4"><Item class="ParticleEmitter" referent="A"><Properties>
+            <string name="Name">Fire</string><bool name="WarpEnabled">true</bool>
+            <float name="Drag">1</float></Properties>
+            <Item class="NotYetKnown" referent="B"><Properties>
+            <string name="Name">Later</string><int name="Count">7</int></Properties></Item></Item></roblox>"#;
+        let file = dir.join("src/Fire.rbxmx");
+        std::fs::write(&file, model).unwrap();
+        let (mut doc, mut st) = crate::project_sync::open(&dir.join("default.project.json")).unwrap();
+        let fire = doc.dom.descendants().find(|i| i.class == "ParticleEmitter").unwrap().referent();
+        doc.set_props("Drag", vec![(fire, rbx_dom_weak::ustr("Drag"), Variant::Float32(3.0))], None);
+        st.write_back(&mut doc);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.contains(r#"<float name="Drag">3</float>"#), "{text}");
+        assert!(text.contains(r#"<bool name="WarpEnabled">true</bool>"#), "{text}");
+        assert!(text.contains(r#"<int name="Count">7</int>"#), "{text}");
+    }
 }
