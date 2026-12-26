@@ -105,6 +105,20 @@ mod tests {
     }
 }
 
+/// Whether a finished upload was refused by moderation. The asset has an ID,
+/// but nobody can load it (`moderationResult` of Roblox's Assets API; an asset
+/// still under review counts as uploaded, as it loads for its creator).
+pub(crate) fn moderation_refused(operation: &Value) -> bool {
+    operation
+        .pointer("/response/moderationResult/moderationState")
+        .and_then(Value::as_str)
+        .is_some_and(|state| state.to_ascii_lowercase().contains("reject"))
+}
+
+pub(crate) fn moderation_refusal(asset_id: u64) -> String {
+    format!("Roblox's moderation refused it, so asset {asset_id} can't be used. Change the file or its name before uploading again.")
+}
+
 /// Both senders assign decimal request indices. Never use array position
 /// for a malformed, missing or duplicate ID. An unordered response could
 /// otherwise populate the wrong asset's cache entry.

@@ -2883,6 +2883,9 @@ pub mod cloud {
                 .ok_or_else(|| {
                     Error("Asset upload: completed operation has no valid assetId".into())
                 })?;
+            if crate::delivery::moderation_refused(&op) {
+                return Err(Error(format!("Asset upload: {}", crate::delivery::moderation_refusal(asset_id))));
+            }
             let revision_id = parse_u64("/response/revisionId");
             let image_asset_id = if req.resolve_image_id && req.asset_type == "Decal" {
                 self.resolve_decal_image_id_async(asset_id).await

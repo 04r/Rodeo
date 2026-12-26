@@ -1447,6 +1447,9 @@ fn upload_asset_inner_with_params(
         .or_else(|| parse_u64("/response/id"))
         .or(req.asset_id)
         .ok_or_else(|| Error::new("Asset upload: completed operation has no valid assetId"))?;
+    if crate::delivery::moderation_refused(&operation) {
+        return Err(error(crate::delivery::moderation_refusal(asset_id)));
+    }
     let revision_id = parse_u64("/response/revisionId");
     Ok(UploadedAsset {
         asset_id,
@@ -2751,6 +2754,25 @@ mod tests {
         assert!(a.grant_universe_asset_permissions(0, &[101]).is_err());
         assert!(a.grant_universe_asset_permissions(4242, &[0]).is_err());
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn an_asset_moderation_refused_is_not_a_success() {
+        for (state, refused) in [("Rejected", true), ("Reviewing", false), ("Approved", false)] {
+            let server = MockServer::start(Arc::new(move |_| {
+                MockReply::json(200, &json!({"done": true, "response": {
+                    "assetId": "800", "revisionId": "1", "moderationResult": {"moderationState": state}
+                }}).to_string())
+            }))
+            .unwrap();
+            let result = api(&server, None).upload_asset("Decal", "Leaf", "", None, "leaf.png", "image/png", b"1234");
+            if refused {
+                let error = result.unwrap_err();
+                assert!(error.0.contains("moderation refused it") && error.0.contains("800"), "{error}");
+            } else {
+                assert_eq!(result.unwrap(), 800);
+            }
+        }
     }
 
     #[test]
