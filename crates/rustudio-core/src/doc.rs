@@ -1374,7 +1374,7 @@ pub fn binary_to_writer<W: std::io::Write>(
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
-    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Lz4)
+    binary_to_writer_with_compression(WithMeta::binary(writer, dom), dom, refs, rbx_binary::CompressionType::Lz4)
 }
 
 /// Same as [`binary_to_writer`], using Zstd chunk compression (as Studio uses
@@ -1384,7 +1384,7 @@ pub fn binary_to_writer_zstd<W: std::io::Write>(
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
-    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
+    binary_to_writer_with_compression(WithMeta::binary(writer, dom), dom, refs, rbx_binary::CompressionType::Zstd)
 }
 
 /// Point-in-time snapshot of a document's saveable subtree for background
@@ -1484,6 +1484,7 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
+    let out = WithMeta::xml(out, dom);
     // Studio is ahead of the reflection database: what it doesn't know is
     // written as it was read, as the binary writer does, not dropped.
     let options = rbx_xml::EncodeOptions::new()
@@ -1509,6 +1510,167 @@ fn binary_to_writer_with_compression<W: std::io::Write>(
     binary_serializer()
         .compression_type(compression)
         .serialize(writer, dom, refs)
+}
+
+/// Where a DataModel keeps what its file says about itself: the META chunk of
+/// a binary file, the `<Meta>` elements of an XML one. Roblox's files say
+/// `ExplicitAutoJoints`: whether the joints between touching surfaces are in
+/// the file. Not a property of any class, so never written as one.
+const FILE_META: &str = "rustudio:FileMeta";
+
+fn file_meta(dom: &WeakDom) -> Option<&rbx_dom_weak::types::Attributes> {
+    match dom.root().properties.get(&ustr(FILE_META)) {
+        Some(Variant::Attributes(meta)) if !meta.is_empty() => Some(meta),
+        _ => None,
+    }
+}
+
+fn meta_text(value: &Variant) -> &str {
+    if let Variant::String(text) = value { text } else { "" }
+}
+
+/// The payload of a binary file's chunk: as is, or in LZ4 or Zstandard.
+fn chunk_data(payload: &[u8], compressed: bool, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if !compressed {
+        return Some(payload.into());
+    }
+    // (A chunk of names and short values: never this long.)
+    if len > 1 << 20 {
+        return None;
+    }
+    let data = if payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        zstd::bulk::decompress(payload, len).ok()?
+    } else {
+        lz4_flex::block::decompress(payload, len).ok()?
+    };
+    Some(data.into())
+}
+
+fn read_binary_meta(bytes: &[u8]) -> Option<rbx_dom_weak::types::Attributes> {
+    let u32_at = |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
+    let mut pos = 32;
+    loop {
+        let (compressed, len) = (u32_at(bytes, pos + 4)?, u32_at(bytes, pos + 8)?);
+        let start = pos + 16;
+        let end = start.checked_add(if compressed == 0 { len } else { compressed })?;
+        let payload = bytes.get(start..end)?;
+        match &bytes[pos..pos + 4] {
+            b"META" => {
+                let data = chunk_data(payload, compressed != 0, len)?;
+                let mut at = 4usize;
+                let mut text = || {
+                    let from = at + 4;
+                    at = from.checked_add(u32_at(&data, at)?)?;
+                    Some(String::from_utf8_lossy(data.get(from..at)?).into_owned())
+                };
+                let mut meta = rbx_dom_weak::types::Attributes::new();
+                for _ in 0..u32_at(&data, 0)? {
+                    let (Some(key), Some(value)) = (text(), text()) else { break };
+                    meta.insert(key, Variant::String(value));
+                }
+                return Some(meta);
+            }
+            // It comes before the instances.
+            b"INST" | b"PROP" | b"PRNT" | b"END\0" => return None,
+            _ => pos = end,
+        }
+    }
+}
+
+const XML_NAMES: [(&str, &str); 5] = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")];
+
+fn from_xml(text: &str) -> String {
+    XML_NAMES.iter().fold(text.to_string(), |text, (name, c)| text.replace(name, c))
+}
+
+fn to_xml(text: &str) -> String {
+    XML_NAMES.iter().rev().fold(text.to_string(), |text, (name, c)| text.replace(c, name))
+}
+
+fn read_xml_meta(bytes: &[u8]) -> Option<rbx_dom_weak::types::Attributes> {
+    // The elements come before the first instance.
+    let end = bytes.windows(5).position(|w| w == b"<Item").unwrap_or(bytes.len());
+    let head = std::str::from_utf8(&bytes[..end]).ok()?;
+    let mut meta = rbx_dom_weak::types::Attributes::new();
+    for part in head.split("<Meta ").skip(1) {
+        let Some((attributes, rest)) = part.split_once('>') else { continue };
+        let Some(name) = attributes.split_once("name=").and_then(|(_, n)| {
+            let quote = n.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            n[1..].split_once(quote).map(|(name, _)| name)
+        }) else { continue };
+        let Some((value, _)) = rest.split_once("</Meta>") else { continue };
+        meta.insert(from_xml(name), Variant::String(from_xml(value)));
+    }
+    Some(meta)
+}
+
+/// Passes what a serializer writes on to `out`, with `extra` put in at one
+/// place: rbx_binary and rbx_xml leave the file's metadata out.
+struct WithMeta<W> {
+    out: W,
+    extra: Vec<u8>,
+    /// How many bytes go before `extra`; None for "through the first `>`".
+    after: Option<usize>,
+}
+
+impl<W: std::io::Write> WithMeta<W> {
+    /// After the file header, before the first chunk.
+    fn binary(out: W, dom: &WeakDom) -> Self {
+        let mut extra = Vec::new();
+        if let Some(meta) = file_meta(dom) {
+            let mut data = (meta.len() as u32).to_le_bytes().to_vec();
+            for (key, value) in meta.iter() {
+                for text in [key.as_str(), meta_text(value)] {
+                    data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                    data.extend_from_slice(text.as_bytes());
+                }
+            }
+            extra.extend_from_slice(b"META");
+            // Not compressed: a compressed length of 0.
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.extend_from_slice(&data);
+        }
+        WithMeta { out, extra, after: Some(32) }
+    }
+
+    /// Inside `<roblox version="4">`.
+    fn xml(out: W, dom: &WeakDom) -> Self {
+        let mut extra = String::new();
+        for (key, value) in file_meta(dom).into_iter().flat_map(|m| m.iter()) {
+            extra.push_str(&format!("\n  <Meta name=\"{}\">{}</Meta>", to_xml(key), to_xml(meta_text(value))));
+        }
+        WithMeta { out, extra: extra.into_bytes(), after: None }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for WithMeta<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.extra.is_empty() {
+            return self.out.write(buf);
+        }
+        let first = match self.after {
+            Some(left) => left.min(buf.len()),
+            None => buf.iter().position(|b| *b == b'>').map_or(buf.len(), |i| i + 1),
+        };
+        self.out.write_all(&buf[..first])?;
+        let reached = match &mut self.after {
+            Some(left) => {
+                *left -= first;
+                *left == 0
+            }
+            None => buf[..first].ends_with(b">"),
+        };
+        if reached {
+            self.out.write_all(&std::mem::take(&mut self.extra))?;
+        }
+        Ok(first)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
 /// Services Studio keeps for the session only (never saved with the place):
@@ -4063,6 +4225,10 @@ impl Document {
             let clean = strip_binary_signature_chunks(bytes);
             rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
         };
+        let meta = if xml { read_xml_meta(head) } else { read_binary_meta(bytes) };
+        if let Some(meta) = meta.filter(|m| !m.is_empty()) {
+            dom.root_mut().properties.insert(ustr(FILE_META), Variant::Attributes(meta));
+        }
         crate::asset_import::restore_imports(&mut dom);
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
@@ -4392,6 +4558,7 @@ impl Document {
         let copied;
         let (dom, refs) = if crate::terrain_store::has_stand_in(&self.dom) {
             let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            dom.root_mut().properties = self.dom.root().properties.clone();
             let roots = self.dom.clone_multiple_into_external(refs, &mut dom);
             crate::terrain_store::materialize(&mut dom);
             copied = (dom, roots);
