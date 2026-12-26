@@ -10,19 +10,16 @@ pub static FILE_MAGIC_HEADER: &[u8] = b"<roblox!";
 pub static FILE_SIGNATURE: &[u8] = b"\x89\xff\x0d\x0a\x1a\x0a";
 pub const FILE_VERSION: u16 = 0;
 
+/// Room made at once for a length read from the file, before its bytes are
+/// seen to be there (rustudio: a damaged length asked for gigabytes).
+pub const READ_AHEAD: usize = 1 << 20;
+
 pub struct ReadInterleavedBufferIter<const N: usize> {
     buffer: Vec<u8>,
     index: usize,
     len: usize,
 }
 
-impl<const N: usize> ReadInterleavedBufferIter<N> {
-    fn new(len: usize) -> Self {
-        let index = 0;
-        let buffer = vec![0; len * N];
-        Self { buffer, index, len }
-    }
-}
 
 impl<const N: usize> Iterator for ReadInterleavedBufferIter<N> {
     type Item = [u8; N];
@@ -103,7 +100,7 @@ pub trait RbxReadExt: Read {
     fn read_binary_string(&mut self) -> io::Result<Vec<u8>> {
         let length = self.read_le_u32()?;
 
-        let mut value = Vec::with_capacity(length as usize);
+        let mut value = Vec::with_capacity((length as usize).min(READ_AHEAD));
         self.take(length as u64).read_to_end(&mut value)?;
 
         Ok(value)
@@ -114,7 +111,7 @@ pub trait RbxReadExt: Read {
     /// generally aren't dilligent about data being valid Unicode.
     fn read_string(&mut self) -> io::Result<String> {
         let length = self.read_le_u32()?;
-        let mut value = String::with_capacity(length as usize);
+        let mut value = String::with_capacity((length as usize).min(READ_AHEAD));
         self.take(length as u64).read_to_string(&mut value)?;
 
         Ok(value)
@@ -124,15 +121,29 @@ pub trait RbxReadExt: Read {
         Ok(self.read_u8()? != 0)
     }
 
+    /// Reads exactly `len` bytes; an error when there are fewer.
+    fn read_bytes(&mut self, len: usize) -> io::Result<Vec<u8>> {
+        let mut value = Vec::with_capacity(len.min(READ_AHEAD));
+        self.take(len as u64).read_to_end(&mut value)?;
+        if value.len() != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+
+        Ok(value)
+    }
+
     /// Create an iterator that reads chunks of N interleaved bytes.
-    /// This function allocates `N * len` bytes before reading.
+    /// This function reads all `N * len` bytes first.
     fn read_interleaved_bytes<const N: usize>(
         &mut self,
         len: usize,
     ) -> io::Result<ReadInterleavedBufferIter<N>> {
-        let mut it = ReadInterleavedBufferIter::new(len);
-        self.read_exact(&mut it.buffer)?;
-        Ok(it)
+        let size = len.checked_mul(N).ok_or(io::ErrorKind::UnexpectedEof)?;
+        Ok(ReadInterleavedBufferIter {
+            buffer: self.read_bytes(size)?,
+            index: 0,
+            len,
+        })
     }
 
     /// Creates an iterator of `len` big-endian i32 values.
@@ -177,11 +188,11 @@ pub trait RbxReadExt: Read {
         &mut self,
         len: usize,
     ) -> io::Result<impl Iterator<Item = i32> + use<Self>> {
-        let mut last = 0;
+        let mut last = 0i32;
         Ok(self
             .read_interleaved_i32_array(len)?
             .map(move |mut referent| {
-                referent += last;
+                referent = last.wrapping_add(referent);
                 last = referent;
                 referent
             }))
