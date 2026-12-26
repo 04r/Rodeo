@@ -384,11 +384,20 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
         leading_closers(&mut stack, rest)
     };
     let split = lead_frame.is_some_and(|f| f.line == ls);
+    let auto_closer = if cfg.auto_close_blocks
+        && (split
+            || rest.trim().is_empty()
+            || rest.chars().all(|c| matches!(c, ')' | ']' | '}' | ',' | ' ' | '\t')))
+    {
+        super::edit_ops::auto_close_block_keyword(text, at)
+    } else {
+        None
+    };
     let mut probe = String::with_capacity(text.len() + 2);
     probe.push_str(&text[..at]);
     probe.push_str(nl);
     let new_ls = probe.len();
-    if !split {
+    if !split && auto_closer.is_none() {
         probe.push_str(&text[at..]);
     } else {
         probe.push_str(&text[le..]);
@@ -400,18 +409,13 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
         // `Connect(function()|)`: the split moves the `)` down, but the
         // function block still needs its `end` before it. Decide that
         // first so the outer indent is probed for the `end)` line.
-        let closer = if cfg.auto_close_blocks {
-            super::edit_ops::auto_close_block_keyword(text, at)
-        } else {
-            None
-        };
         let mut probe2 = String::with_capacity(text.len() + 2 * nl.len() + indent.len());
         probe2.push_str(&text[..at]);
         probe2.push_str(nl);
         probe2.push_str(&indent);
         probe2.push_str(nl);
         let ls2 = probe2.len();
-        if let Some(kw) = closer {
+        if let Some(kw) = auto_closer {
             probe2.push_str(kw);
         }
         probe2.push_str(&text[at..]);
@@ -431,22 +435,17 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
         };
         insert.push_str(nl);
         insert.push_str(&outer);
-        if let Some(kw) = closer {
+        if let Some(kw) = auto_closer {
             insert.push_str(kw);
         }
-    } else if cfg.auto_close_blocks
-        && (rest.trim().is_empty()
-            || rest.chars().all(|c| matches!(c, ')' | ']' | '}' | ',' | ' ' | '\t')))
-    {
-        if let Some(closer) = super::edit_ops::auto_close_block_keyword(text, at) {
-            let outer = lead_frame.map_or_else(
-                || leading_ws(text, ls).to_string(),
-                |f| leading_ws(text, f.line).to_string(),
-            );
-            insert.push_str(nl);
-            insert.push_str(&outer);
-            insert.push_str(closer);
-        }
+    } else if let Some(closer) = auto_closer {
+        let outer = lead_frame.map_or_else(
+            || leading_ws(text, ls).to_string(),
+            |f| leading_ws(text, f.line).to_string(),
+        );
+        insert.push_str(nl);
+        insert.push_str(&outer);
+        insert.push_str(closer);
     }
     text.insert_str(at, &insert);
     let mut cursor = at + cursor_in_insert;
