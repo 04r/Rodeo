@@ -458,10 +458,14 @@ not implemented.
    work on persistent one-stud navigation tiles. Remaining Studio differences
    include corner placement, slope boundaries and rebuild timing. See
    [geometry parity](../checks/parity/geometry.md#pathfinding).
-3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
+3. ~~**TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.~~ (done: `domains/services_core.rs`, measured against Studio's edit/server rules; this list lagged the code)
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).
 6. The rest of `missing_game_members_by_class` in the coverage report.
+   Since: `Workspace:CalculateJumpHeight` / `CalculateJumpPower` /
+   `CalculateJumpDistance` (RobloxScriptSecurity; the Studio-measured
+   7.1585116386414 at gravity 196.2, JumpPower 50 — take-off at
+   `mech::JUMP_TAKEOFF_FACTOR` × JumpPower).
 
 ### UIBlur (Studio 0.750)
 
