@@ -1974,7 +1974,7 @@ fn clean_stale_temps(dir: &Path) {
             .split('-')
             .next()
             .and_then(|p| p.parse::<u32>().ok())
-            .is_some_and(|pid| !rustudio_core::platform::session_alive(pid, written));
+            .is_some_and(|pid| pid != std::process::id() && !rustudio_core::platform::session_alive(pid, written));
         let old = written.elapsed().is_ok_and(|age| age.as_secs() > STALE_TMP_SECS);
         if pid_dead || old {
             let _ = std::fs::remove_file(entry.path());
