@@ -327,13 +327,16 @@ pub(crate) fn error_message(text: &str) -> Option<String> {
 
 const BASEPLATE_TEMPLATE_ID: u64 = 95206881;
 
+/// The new universe ID, its start place ID, and why its name or description
+/// could not be set. The experience exists by then: an error instead would
+/// have the person create a second one.
 pub(crate) fn create_experience(
     session: &Session,
     ep: &Endpoints,
     name: &str,
     description: &str,
     group: Option<u64>,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, Option<String>)> {
     if name.trim().is_empty() {
         return Err(Error::new("Enter a name for the experience"));
     }
@@ -353,22 +356,23 @@ pub(crate) fn create_experience(
     let universe = created_id(&reply, "universeId", "Create experience")?;
     let place = created_id(&reply, "rootPlaceId", &format!("Create experience {universe}"))?;
 
-    write_json(
+    let named = write_json(
         session,
         "PATCH",
         &format!("{}/v2/universes/{universe}/configuration", ep.develop),
         &format!("Experience {universe} (start place {place}) was created, but setting its name and description"),
         json!({ "name": name, "description": description }),
-    )?;
-    Ok((universe, place))
+    );
+    Ok((universe, place, named.err().map(|e| e.0)))
 }
 
+/// The new place ID, and why it could not be named (see [`create_experience`]).
 pub(crate) fn create_place(
     session: &Session,
     ep: &Endpoints,
     universe: u64,
     name: &str,
-) -> Result<u64> {
+) -> Result<(u64, Option<String>)> {
     let name = name.trim();
     if name.is_empty() {
         return Err(Error::new("Enter a name for the place"));
@@ -387,14 +391,14 @@ pub(crate) fn create_place(
     let reply = json(&text).unwrap_or_default();
     let place = created_id(&reply, "placeId", "Create place")?;
 
-    write_json(
+    let named = write_json(
         session,
         "PATCH",
         &format!("{}/v2/places/{place}", ep.develop),
         &format!("Place {place} was created in experience {universe}, but setting its name"),
         json!({ "name": name }),
-    )?;
-    Ok(place)
+    );
+    Ok((place, named.err().map(|e| e.0)))
 }
 
 pub(crate) fn rename_place(
@@ -682,7 +686,7 @@ impl CloudApi {
     }
 
     /// Creates a new sub-place inside `universe_id` and sets its display name.
-    pub fn create_place(&self, universe_id: u64, name: &str) -> Result<u64> {
+    pub fn create_place(&self, universe_id: u64, name: &str) -> Result<(u64, Option<String>)> {
         create_place(&self.session, &self.ep, universe_id, name)
     }
 
@@ -2080,16 +2084,46 @@ mod tests {
         let a = api(&server, None);
         assert_eq!(
             create_experience(&a.session, &a.ep, "New experience", "Test", None).unwrap(),
-            (42, 100)
+            (42, 100, None)
         );
-        assert_eq!(create_experience(&a.session, &a.ep, "New experience", "Test", Some(314)).unwrap(), (42, 100));
-        let err = create_place(&a.session, &a.ep, 42, "New place").unwrap_err();
-        assert!(err.0.contains("Place 101 was created in experience 42"));
-        assert!(err.0.contains("Name rejected"));
+        assert_eq!(create_experience(&a.session, &a.ep, "New experience", "Test", Some(314)).unwrap(), (42, 100, None));
+        let (place, warning) = create_place(&a.session, &a.ep, 42, "New place").unwrap();
+        assert_eq!(place, 101);
+        let warning = warning.unwrap();
+        assert!(warning.contains("Place 101 was created in experience 42"));
+        assert!(warning.contains("Name rejected"));
         let requests = server.requests();
         assert_eq!(requests.len(), 7);
         for req in &requests[1..] {
             assert_eq!(req.header("x-csrf-token"), Some("mock-token"));
+        }
+    }
+
+    #[test]
+    fn a_refused_name_still_gives_the_experience_and_place_just_created() {
+        for hangs_up in [false, true] {
+            let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+                match (req.method.as_str(), req.path.as_str()) {
+                    ("POST", "/apis/universes/v1/universes/create") => {
+                        MockReply::json(200, r#"{"universeId":42,"rootPlaceId":100}"#)
+                    }
+                    ("POST", "/apis/universes/v1/user/universes/42/places") => MockReply::json(200, r#"{"placeId":101}"#),
+                    // The connection drops without an answer.
+                    ("PATCH", _) if hangs_up => std::panic::resume_unwind(Box::new(())),
+                    ("PATCH", _) => MockReply::json(400, r#"{"errors":[{"message":"Name rejected"}]}"#),
+                    _ => MockReply::json(404, "{}"),
+                }
+            }))
+            .unwrap();
+            let a = api(&server, None);
+            let (universe, place, warning) = create_experience(&a.session, &a.ep, "Bad name", "", None).unwrap();
+            assert_eq!((universe, place), (42, 100));
+            let warning = warning.unwrap();
+            assert!(warning.contains("Experience 42 (start place 100) was created"), "{warning}");
+            assert!(hangs_up || warning.contains("Name rejected"), "{warning}");
+            let (place, warning) = create_place(&a.session, &a.ep, 42, "Bad name").unwrap();
+            assert_eq!(place, 101);
+            assert!(warning.unwrap().contains("Place 101 was created in experience 42"));
         }
     }
 
@@ -2120,7 +2154,7 @@ mod tests {
         assert!(a.rename_place(101, "   ").is_err());
         assert!(a.rename_place(0, "Lobby").is_err());
         a.rename_place(101, "  Boss Arena  ").unwrap();
-        assert_eq!(a.create_place(42, "  Lobby  ").unwrap(), 102);
+        assert_eq!(a.create_place(42, "  Lobby  ").unwrap(), (102, None));
     }
 
     #[test]

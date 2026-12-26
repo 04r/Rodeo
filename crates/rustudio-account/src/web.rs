@@ -1799,7 +1799,7 @@ pub mod api {
             name: &str,
             description: &str,
             group: Option<u64>,
-        ) -> Result<(u64, u64)> {
+        ) -> Result<(u64, u64, Option<String>)> {
             let api = super::cloud::CloudApi::new(
                 self.session.downloader(),
                 super::cloud::Endpoints::default(),
@@ -1808,7 +1808,7 @@ pub mod api {
             api.create_experience_async(name, description, group).await
         }
 
-        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<u64> {
+        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<(u64, Option<String>)> {
             let api = super::cloud::CloudApi::new(
                 self.session.downloader(),
                 super::cloud::Endpoints::default(),
@@ -2404,7 +2404,7 @@ pub mod cloud {
             name: &str,
             description: &str,
             group: Option<u64>,
-        ) -> Result<(u64, u64)> {
+        ) -> Result<(u64, u64, Option<String>)> {
             if name.trim().is_empty() {
                 return Err(Error("Enter a name for the experience".into()));
             }
@@ -2432,17 +2432,17 @@ pub mod cloud {
                 .filter(|&id| id != 0)
                 .ok_or_else(|| Error(format!("Create experience {universe} succeeded but Roblox did not return a valid rootPlaceId")))?;
 
-            self.write_json_async(
+            let named = self.write_json_async(
                 "PATCH",
                 &format!("{}/v2/universes/{universe}/configuration", self.ep.develop),
                 &format!("Experience {universe} (start place {place}) was created, but setting its name and description"),
                 serde_json::json!({ "name": name, "description": description }),
             )
-            .await?;
-            Ok((universe, place))
+            .await;
+            Ok((universe, place, named.err().map(|e| e.0)))
         }
 
-        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<u64> {
+        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<(u64, Option<String>)> {
             let name = name.trim();
             if name.is_empty() {
                 return Err(Error("Enter a name for the place".into()));
@@ -2465,14 +2465,14 @@ pub mod cloud {
                 .filter(|&id| id != 0)
                 .ok_or_else(|| Error("Create place succeeded but Roblox did not return a valid placeId".into()))?;
 
-            self.write_json_async(
+            let named = self.write_json_async(
                 "PATCH",
                 &format!("{}/v2/places/{place}", self.ep.develop),
                 &format!("Place {place} was created in experience {universe}, but setting its name"),
                 serde_json::json!({ "name": name }),
             )
-            .await?;
-            Ok(place)
+            .await;
+            Ok((place, named.err().map(|e| e.0)))
         }
 
         pub async fn rename_place_async(&self, place: u64, name: &str) -> Result<()> {
