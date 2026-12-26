@@ -291,10 +291,11 @@ impl Editor {
                 },
                 None,
             ),
-            "cut" | "copy" => (sel || self.has_active_edit_script(), None),
-            "duplicate" | "delete" => (sel, None),
+            "cut" | "copy" => (sel || self.has_active_edit_script() || self.terrain_region_owns_edit(), None),
+            "duplicate" | "delete" => (sel || self.terrain_region_owns_edit(), None),
             "paste" => (
                 self.has_paste_data()
+                    || (self.terrain_region_owns_edit() && self.terrain_ed.has_clipboard())
                     || (self.has_active_edit_script()
                         && crate::script_editor::can_paste_text_clipboard()),
                 None,
