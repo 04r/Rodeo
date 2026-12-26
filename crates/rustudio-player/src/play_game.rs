@@ -127,6 +127,14 @@ fn tool_handle(d: &Document, tool: Ref) -> Option<Ref> {
     })
 }
 
+/// The text over a tool's hotbar slot while the mouse is on it.
+fn tool_tip(d: &Document, tool: Ref) -> String {
+    match d.prop(tool, "ToolTip") {
+        Some(Variant::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
 /// Roblox `Tool.RequiresHandle` defaults to `true`: if `true`, the Tool must
 /// have a direct `BasePart` child named `"Handle"` to equip / activate / touch-pickup.
 fn tool_has_required_handle(d: &Document, tool: Ref) -> bool {
@@ -5252,6 +5260,9 @@ impl Game {
                     if interact.clicked() && self.hotbar_mouse_drag.is_none() {
                         slots.push(n);
                     }
+                    if interact.hovered() && self.hotbar_mouse_drag.is_none() {
+                        self.gui.draw_hotbar_tip(&ctx, &painter, &mut self.assets, r, &info[n].tip);
+                    }
                 }
             }
             if !native_touch_hotbar {
@@ -5600,7 +5611,7 @@ impl Game {
         rustudio_engine::gui::Gui::hotbar_rects(hotbar_rect, count)
     }
 
-    pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {
+    pub(crate) fn play_hotbar(&self) -> Vec<rustudio_engine::gui::HotbarSlot> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
         if let Some(view) = self.active_client_view() {
             return view.hotbar.clone();
@@ -5624,7 +5635,7 @@ impl Game {
                     let texture = rustudio_render::scene::content_string(cd.prop(tool, "TextureId"))
                         .unwrap_or_default();
                     let is_eq = cmodel.is_some() && Some(inst.parent()) == cmodel;
-                    Some((name, texture, is_eq))
+                    Some(rustudio_engine::gui::HotbarSlot { name, texture, tip: tool_tip(cd, tool), equipped: is_eq })
                 })
                 .collect();
         }
@@ -5635,7 +5646,8 @@ impl Game {
             let name = d.and_then(|d| d.dom.get_by_ref(tool)).map(|i| i.name.clone()).unwrap_or_default();
             let texture = rustudio_render::scene::content_string(d.and_then(|d| d.prop(tool, "TextureId")))
                 .unwrap_or_default();
-            (name, texture, Some(tool) == equipped)
+            let tip = d.map(|d| tool_tip(d, tool)).unwrap_or_default();
+            rustudio_engine::gui::HotbarSlot { name, texture, tip, equipped: Some(tool) == equipped }
         }).collect()
     }
 
@@ -6932,7 +6944,7 @@ mod world_mouse_tests {
         game.show_core_gui = true;
         game.play_shows_client = true;
         let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
-        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool"));
+        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool").with_property("ToolTip", "Tap to use"));
         game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
         game.start_play_joined();
 
@@ -6947,6 +6959,7 @@ mod world_mouse_tests {
         game.viewport_rect = rect;
         let slot_rects = game.native_hotbar_rects(rect);
         assert_eq!(slot_rects.len(), 1);
+        assert_eq!(game.play_hotbar()[0].tip, "Tap to use", "Tool.ToolTip");
         let tap_pos = slot_rects[0].center();
 
         for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {

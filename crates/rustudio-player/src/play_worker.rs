@@ -1568,7 +1568,7 @@ pub struct PlayView {
     pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     pub(crate) backpack_on: bool,
     pub(crate) emotes_on: bool,
-    pub(crate) hotbar: Vec<(String, String, bool)>,
+    pub(crate) hotbar: Vec<rustudio_engine::gui::HotbarSlot>,
     status: String,
     /// The client's UserGameSettings (the in-game menu's Settings page
     /// shows them; the main thread has no client to ask).

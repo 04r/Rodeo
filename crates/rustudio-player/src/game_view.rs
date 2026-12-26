@@ -8298,6 +8298,9 @@ impl Game {
                             if interact.clicked() && hotbar_mouse_drag.is_none() {
                                 slots.push(n);
                             }
+                            if interact.hovered() && hotbar_mouse_drag.is_none() && !use_multi_touch {
+                                win.gui.draw_hotbar_tip(&ctx, &painter, assets, r, &info[n].tip);
+                            }
                         }
                         if let Some(from) = *hotbar_mouse_drag {
                             if ctx.input(|i| !i.pointer.primary_down()) {
