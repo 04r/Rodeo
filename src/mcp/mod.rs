@@ -32,6 +32,8 @@ mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use exec::base64;
+#[cfg(unix)]
+pub(crate) use exec::NOT_DRAWN;
 #[cfg(not(target_arch = "wasm32"))]
 mod monetization;
 #[cfg(not(target_arch = "wasm32"))]
@@ -271,9 +273,12 @@ pub(crate) enum Op {
         requested: bool,
         settled: bool,
         asked: Instant,
-        /// `Game::frame_no` when asked: the shot is a frame drawn after it,
-        /// so a camera moved in the same call (frame_shot) is in the picture.
+        /// The pictures counted (`Mcp::views`) when asked: the shot is one
+        /// drawn after them, so a camera moved in the same call (frame_shot)
+        /// is in it.
         after: u64,
+        /// `frame_shot`: the editor camera was put somewhere for it.
+        aimed: bool,
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
@@ -347,6 +352,7 @@ pub struct Mcp {
     pub panel_open: bool,
     pub tab: ui::Tab,
     pub output: OutputMirror,
+    pub(crate) views: exec::DrawnViews,
     next_id: u64,
     /// The person allowed every call until the window closes.
     pub allow_all: bool,
@@ -386,6 +392,7 @@ impl Default for Mcp {
             panel_open: false,
             tab: ui::Tab::Settings,
             output: OutputMirror::default(),
+            views: Default::default(),
             next_id: 1,
             allow_all: false,
             started: false,
