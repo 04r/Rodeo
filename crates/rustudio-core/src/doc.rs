@@ -880,8 +880,94 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                 }
             }
         }
+        add_studio_defaults(&mut cloned);
         cloned
     })
+}
+
+/// Gives each class the defaults [`studio_default`] measured in Studio, over
+/// the reflection database's. A binary file has a value for every instance of
+/// a class or for none, so a save fills this one in for the instances that
+/// don't have the property; it has to be the value the editor shows for them.
+fn add_studio_defaults(db: &mut rbx_reflection::ReflectionDatabase<'static>) {
+    use rbx_dom_weak::types::Enum;
+    use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+    let mut found: Vec<(&'static str, &'static str, Variant)> = Vec::new();
+    for (class, desc) in &db.classes {
+        let class = ustr(class).as_str();
+        let mut seen = std::collections::HashSet::new();
+        for holder in db.superclasses_iter(desc) {
+            for (name, prop) in &holder.properties {
+                let name = ustr(name).as_str();
+                let PropertyKind::Canonical { serialization } = &prop.kind else { continue };
+                let saved = match serialization {
+                    PropertySerialization::Serializes => prop,
+                    PropertySerialization::SerializesAs(alt) => match holder.properties.get(alt) {
+                        Some(alt) => alt,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                seen.insert(name);
+                let current = db.find_default_property(desc, name);
+                let ty = current.map_or(saved.data_type.ty(), |v| v.ty());
+                let value = studio_default(class, name).filter(|v| v.ty() == ty).or_else(|| match &saved.data_type {
+                    DataType::Enum(e) if current.is_none() => {
+                        let first = db.enums.get(e)?.items.values().min()?;
+                        Some(Variant::Enum(Enum::from_u32(*first)))
+                    }
+                    _ => None,
+                });
+                if let Some(value) = value.filter(|v| current != Some(v)) {
+                    found.push((class, name, value));
+                }
+            }
+        }
+        found.extend(newer_defaults(class).into_iter().filter(|(name, _)| !seen.contains(name)).map(|(name, v)| (class, name, v)));
+    }
+    for (class, name, value) in found {
+        if let Some(c) = db.classes.get_mut(class) {
+            c.default_properties.insert(name, value);
+        }
+    }
+    // Classes newer than the database: only their defaults, so that they are
+    // still read and written as unknown ones.
+    for name in crate::api::get().into_iter().flat_map(|a| a.classes.keys()) {
+        if !db.classes.contains_key(name.as_str()) && is_creatable_class(name) {
+            let mut class = rbx_reflection::ClassDescriptor::new(ustr(name).as_str());
+            class.default_properties.extend(newer_defaults(name));
+            db.classes.insert(class.name, class);
+        }
+    }
+}
+
+/// The defaults of the saved properties of `class` that the reflection
+/// database doesn't have, from the API dump. The dump names the properties but
+/// gives no values. For an enum without a measured one its first item stands
+/// in (an estimate): rbx_binary would write 4294967295, which is no item.
+fn newer_defaults(class: &str) -> Vec<(&'static str, Variant)> {
+    let Some(api) = crate::api::get() else { return Vec::new() };
+    let known = |member: &str| {
+        db().classes.get(class).is_some_and(|c| db().superclasses_iter(c).any(|c| c.properties.contains_key(member)))
+    };
+    let mut found = Vec::new();
+    let mut cur = Some(class);
+    while let Some(declared) = cur.and_then(|c| api.classes.get(c)) {
+        for (member, m) in &declared.members {
+            if m.kind != crate::api::Kind::Property || !m.can_save || known(member) {
+                continue;
+            }
+            let value = studio_default(class, member).or_else(|| {
+                let (category, ty) = m.value_type.as_ref()?;
+                let items = api.enums.get(ty).filter(|_| category == "Enum")?;
+                let first = items.iter().map(|(_, v)| *v).min()?;
+                Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(first)))
+            });
+            found.extend(value.map(|v| (ustr(member).as_str(), v)));
+        }
+        cur = declared.superclass.as_deref();
+    }
+    found
 }
 
 /// Returns an `rbx_binary::Serializer` configured with [`serialize_db`].
@@ -1429,7 +1515,7 @@ pub fn binary_to_writer<W: std::io::Write>(
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
-    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Lz4)
+    binary_to_writer_with_compression(WithMeta::binary(writer, dom), dom, refs, rbx_binary::CompressionType::Lz4)
 }
 
 /// Same as [`binary_to_writer`], using Zstd chunk compression (as Studio uses
@@ -1439,7 +1525,7 @@ pub fn binary_to_writer_zstd<W: std::io::Write>(
     dom: &WeakDom,
     refs: &[Ref],
 ) -> Result<(), rbx_binary::EncodeError> {
-    binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
+    binary_to_writer_with_compression(WithMeta::binary(writer, dom), dom, refs, rbx_binary::CompressionType::Zstd)
 }
 
 /// Point-in-time snapshot of a document's saveable subtree for background
@@ -1583,6 +1669,7 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
+    let out = WithMeta::xml(out, dom);
     // Studio is ahead of the reflection database: what it doesn't know is
     // written as it was read, as the binary writer does, not dropped.
     let options = rbx_xml::EncodeOptions::new()
@@ -1595,20 +1682,200 @@ pub fn xml_to_writer<W: std::io::Write>(
     rbx_xml::to_writer(out, dom, refs, options).map_err(|e| e.to_string())
 }
 
+/// [`serialize_db`] with the services of a place it doesn't know, or None when
+/// it has them all. A binary file marks the classes that are services, and
+/// Studio can only make those by that mark; rbx_binary takes it from the
+/// database. The DataModel of a place holds nothing but services, so a class
+/// there is one unless the API dump says it can be created.
+fn db_with_new_services(dom: &WeakDom, refs: &[Ref]) -> Option<rbx_reflection::ReflectionDatabase<'static>> {
+    let classes = || refs.iter().filter_map(|r| dom.get_by_ref(*r)).map(|i| i.class);
+    if !classes().any(|c| c == "Workspace") {
+        return None;
+    }
+    let mut db = None;
+    for class in classes().filter(|c| !serialize_db().classes.contains_key(c.as_str()) && !is_creatable_class(c)) {
+        let mut service = rbx_reflection::ClassDescriptor::new(class.as_str());
+        service.tags.insert(rbx_reflection::ClassTag::Service);
+        db.get_or_insert_with(|| serialize_db().clone()).classes.insert(service.name, service);
+    }
+    db
+}
+
 fn binary_to_writer_with_compression<W: std::io::Write>(
     writer: W,
     dom: &WeakDom,
     refs: &[Ref],
     compression: rbx_binary::CompressionType,
 ) -> Result<(), rbx_binary::EncodeError> {
+    let with_services = db_with_new_services(dom, refs);
+    let serializer = rbx_binary::Serializer::new()
+        .reflection_database(with_services.as_ref().unwrap_or_else(|| serialize_db()))
+        .compression_type(compression);
     if let Some((clean, roots)) = serialization_snapshot(dom, refs, false) {
-        return binary_serializer()
-            .compression_type(compression)
-            .serialize(writer, &clean, &roots);
+        return serializer.serialize(writer, &clean, &roots);
     }
-    binary_serializer()
-        .compression_type(compression)
-        .serialize(writer, dom, refs)
+    serializer.serialize(writer, dom, refs)
+}
+
+/// Where a DataModel keeps what its file says about itself: the META chunk of
+/// a binary file, the `<Meta>` elements of an XML one. Roblox's files say
+/// `ExplicitAutoJoints`: whether the joints between touching surfaces are in
+/// the file. Not a property of any class, so never written as one.
+const FILE_META: &str = "rustudio:FileMeta";
+
+fn file_meta(dom: &WeakDom) -> Option<&rbx_dom_weak::types::Attributes> {
+    match dom.root().properties.get(&ustr(FILE_META)) {
+        Some(Variant::Attributes(meta)) if !meta.is_empty() => Some(meta),
+        _ => None,
+    }
+}
+
+fn meta_text(value: &Variant) -> &str {
+    if let Variant::String(text) = value { text } else { "" }
+}
+
+/// The payload of a binary file's chunk: as is, or in LZ4 or Zstandard.
+fn chunk_data(payload: &[u8], compressed: bool, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if !compressed {
+        return Some(payload.into());
+    }
+    // (A chunk of names and short values: never this long.)
+    if len > 1 << 20 {
+        return None;
+    }
+    let data = if payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        zstd::bulk::decompress(payload, len).ok()?
+    } else {
+        lz4_flex::block::decompress(payload, len).ok()?
+    };
+    Some(data.into())
+}
+
+fn read_binary_meta(bytes: &[u8]) -> Option<rbx_dom_weak::types::Attributes> {
+    let u32_at = |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
+    let mut pos = 32;
+    loop {
+        let (compressed, len) = (u32_at(bytes, pos + 4)?, u32_at(bytes, pos + 8)?);
+        let start = pos + 16;
+        let end = start.checked_add(if compressed == 0 { len } else { compressed })?;
+        let payload = bytes.get(start..end)?;
+        match &bytes[pos..pos + 4] {
+            b"META" => {
+                let data = chunk_data(payload, compressed != 0, len)?;
+                let mut at = 4usize;
+                let mut text = || {
+                    let from = at + 4;
+                    at = from.checked_add(u32_at(&data, at)?)?;
+                    Some(String::from_utf8_lossy(data.get(from..at)?).into_owned())
+                };
+                let mut meta = rbx_dom_weak::types::Attributes::new();
+                for _ in 0..u32_at(&data, 0)? {
+                    let (Some(key), Some(value)) = (text(), text()) else { break };
+                    meta.insert(key, Variant::String(value));
+                }
+                return Some(meta);
+            }
+            // It comes before the instances.
+            b"INST" | b"PROP" | b"PRNT" | b"END\0" => return None,
+            _ => pos = end,
+        }
+    }
+}
+
+const XML_NAMES: [(&str, &str); 5] = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")];
+
+fn from_xml(text: &str) -> String {
+    XML_NAMES.iter().fold(text.to_string(), |text, (name, c)| text.replace(name, c))
+}
+
+fn to_xml(text: &str) -> String {
+    XML_NAMES.iter().rev().fold(text.to_string(), |text, (name, c)| text.replace(c, name))
+}
+
+fn read_xml_meta(bytes: &[u8]) -> Option<rbx_dom_weak::types::Attributes> {
+    // The elements come before the first instance.
+    let end = bytes.windows(5).position(|w| w == b"<Item").unwrap_or(bytes.len());
+    let head = std::str::from_utf8(&bytes[..end]).ok()?;
+    let mut meta = rbx_dom_weak::types::Attributes::new();
+    for part in head.split("<Meta ").skip(1) {
+        let Some((attributes, rest)) = part.split_once('>') else { continue };
+        let Some(name) = attributes.split_once("name=").and_then(|(_, n)| {
+            let quote = n.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            n[1..].split_once(quote).map(|(name, _)| name)
+        }) else { continue };
+        let Some((value, _)) = rest.split_once("</Meta>") else { continue };
+        meta.insert(from_xml(name), Variant::String(from_xml(value)));
+    }
+    Some(meta)
+}
+
+/// Passes what a serializer writes on to `out`, with `extra` put in at one
+/// place: rbx_binary and rbx_xml leave the file's metadata out.
+struct WithMeta<W> {
+    out: W,
+    extra: Vec<u8>,
+    /// How many bytes go before `extra`; None for "through the first `>`".
+    after: Option<usize>,
+}
+
+impl<W: std::io::Write> WithMeta<W> {
+    /// After the file header, before the first chunk.
+    fn binary(out: W, dom: &WeakDom) -> Self {
+        let mut extra = Vec::new();
+        if let Some(meta) = file_meta(dom) {
+            let mut data = (meta.len() as u32).to_le_bytes().to_vec();
+            for (key, value) in meta.iter() {
+                for text in [key.as_str(), meta_text(value)] {
+                    data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                    data.extend_from_slice(text.as_bytes());
+                }
+            }
+            extra.extend_from_slice(b"META");
+            // Not compressed: a compressed length of 0.
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.extend_from_slice(&data);
+        }
+        WithMeta { out, extra, after: Some(32) }
+    }
+
+    /// Inside `<roblox version="4">`.
+    fn xml(out: W, dom: &WeakDom) -> Self {
+        let mut extra = String::new();
+        for (key, value) in file_meta(dom).into_iter().flat_map(|m| m.iter()) {
+            extra.push_str(&format!("\n  <Meta name=\"{}\">{}</Meta>", to_xml(key), to_xml(meta_text(value))));
+        }
+        WithMeta { out, extra: extra.into_bytes(), after: None }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for WithMeta<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.extra.is_empty() {
+            return self.out.write(buf);
+        }
+        let first = match self.after {
+            Some(left) => left.min(buf.len()),
+            None => buf.iter().position(|b| *b == b'>').map_or(buf.len(), |i| i + 1),
+        };
+        self.out.write_all(&buf[..first])?;
+        let reached = match &mut self.after {
+            Some(left) => {
+                *left -= first;
+                *left == 0
+            }
+            None => buf[..first].ends_with(b">"),
+        };
+        if reached {
+            self.out.write_all(&std::mem::take(&mut self.extra))?;
+        }
+        Ok(first)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
 /// Services Studio keeps for the session only (never saved with the place):
@@ -4167,6 +4434,10 @@ impl Document {
             let clean = strip_binary_signature_chunks(bytes);
             rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
         };
+        let meta = if xml { read_xml_meta(head) } else { read_binary_meta(bytes) };
+        if let Some(meta) = meta.filter(|m| !m.is_empty()) {
+            dom.root_mut().properties.insert(ustr(FILE_META), Variant::Attributes(meta));
+        }
         crate::asset_import::restore_imports(&mut dom);
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
@@ -4499,6 +4770,7 @@ impl Document {
         let copied;
         let (dom, refs) = if crate::terrain_store::has_stand_in(&self.dom) {
             let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            dom.root_mut().properties = self.dom.root().properties.clone();
             let roots = self.dom.clone_multiple_into_external(refs, &mut dom);
             crate::terrain_store::materialize(&mut dom);
             copied = (dom, roots);
