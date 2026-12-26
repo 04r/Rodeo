@@ -26278,8 +26278,8 @@ mod weld_offset_tests {
         let r = security::with_main_identity(&rt.lua, security::CORE, || {
             rt.lua
                 .load(r#"
-                    print("jump-height", math.abs(workspace:CalculateJumpHeight(196.2, 50) - 7.1585116386414) < 1e-9)
-                    print("jump-power", math.abs(workspace:CalculateJumpPower(196.2, 7.1585116386414) - 50) < 1e-9)
+                    print("jump-height", math.abs(workspace:CalculateJumpHeight(196.2, 50) - 7.1585116386414) < 1e-6)
+                    print("jump-power", math.abs(workspace:CalculateJumpPower(196.2, 7.1585116386414) - 50) < 1e-6)
                     print("jump-distance", math.abs(workspace:CalculateJumpDistance(196.2, 50, 16) - 16 * 2 * 53 / 196.2) < 1e-9)
                 "#)
                 .set_name("=core")

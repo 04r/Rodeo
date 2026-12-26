@@ -2224,23 +2224,25 @@ fn in_dead_character(d: &Document, r: Ref) -> bool {
 /// `Workspace:CalculateJumpHeight(gravity, jumpPower)` (RobloxScriptSecurity):
 /// the apex of a jump leaving at JumpPower × `mech::JUMP_TAKEOFF_FACTOR`
 /// (Studio's 1.06 take-off factor, also what the Humanoid's own jump uses).
-/// Measured in Studio: CalculateJumpHeight(196.2, 50) = 7.1585116386414,
-/// which is exactly 53² / (2 × 196.2).
+/// Measured in Studio: CalculateJumpHeight(196.2, 50) = 7.1585116386414
+/// (f32-rounded 53² / (2 × 196.2)).
+const JUMP_TAKEOFF_F64: f64 = 1.06;
+
 fn jump_height(gravity: f64, jump_power: f64) -> f64 {
-    let v = jump_power * rustudio_core::mech::JUMP_TAKEOFF_FACTOR as f64;
+    let v = jump_power * JUMP_TAKEOFF_F64;
     v * v / (2.0 * gravity)
 }
 
 /// `Workspace:CalculateJumpPower(gravity, jumpHeight)`: the inverse.
 fn jump_power_for_height(gravity: f64, jump_height: f64) -> f64 {
-    (2.0 * gravity * jump_height).sqrt() / rustudio_core::mech::JUMP_TAKEOFF_FACTOR as f64
+    (2.0 * gravity * jump_height).sqrt() / JUMP_TAKEOFF_F64
 }
 
 /// `Workspace:CalculateJumpDistance(gravity, jumpPower, walkSpeed)`:
 /// horizontal distance at walkSpeed over the jump's full airtime
 /// (2 × take-off velocity / gravity).
 fn jump_distance(gravity: f64, jump_power: f64, walk_speed: f64) -> f64 {
-    walk_speed * 2.0 * jump_power * rustudio_core::mech::JUMP_TAKEOFF_FACTOR as f64 / gravity
+    walk_speed * 2.0 * jump_power * JUMP_TAKEOFF_F64 / gravity
 }
 
 pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
@@ -4507,9 +4509,9 @@ mod tests {
     #[test]
     fn calculate_jump_formulas_match_studio() {
         // Measured in Studio: workspace:CalculateJumpHeight(196.2, 50) is
-        // 7.1585116386414 (= 53² / (2 × 196.2): JumpPower leaves at 1.06×).
-        assert!((jump_height(196.2, 50.0) - 7.1585116386414).abs() < 1e-9);
-        assert!((jump_power_for_height(196.2, 7.1585116386414) - 50.0).abs() < 1e-9);
+        // 7.1585116386414 (f32-rounded 53² / (2 × 196.2): JumpPower leaves at 1.06×).
+        assert!((jump_height(196.2, 50.0) - 7.1585116386414).abs() < 1e-6);
+        assert!((jump_power_for_height(196.2, 7.1585116386414) - 50.0).abs() < 1e-6);
         // Distance: walkSpeed × airtime, airtime = 2 × 53 / 196.2.
         assert!((jump_distance(196.2, 50.0, 16.0) - 16.0 * 2.0 * 53.0 / 196.2).abs() < 1e-9);
         // Round trip at another gravity.
