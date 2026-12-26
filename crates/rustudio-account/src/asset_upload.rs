@@ -1,3 +1,4 @@
+use crate::cloud::send_upload;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -232,8 +233,7 @@ pub(crate) fn multipart_upload_chunks_with_params<E>(
     }
     let start = Value::Object(start_obj);
     let call = |method: &str, url: &str, body: &[u8]| -> Result<String, E> {
-        let (status, text) = session
-            .send_csrf_with_timeout(method, url, "application/json", body, Some(Duration::from_secs(60)))
+        let (status, text) = send_upload(session, method, url, "application/json", body, Duration::from_secs(60))
             .map_err(|e| error(e.0))?;
         check_reply(status, text)
     };
@@ -299,12 +299,13 @@ pub(crate) fn multipart_upload_chunks_with_params<E>(
         let done = serde_json::json!({ "chunkNum": chunk, "etag": etag });
         call("POST", &format!("{base}:multipartUploadChunkComplete"), done.to_string().as_bytes())?;
     }
-    commit(session.send_csrf_with_timeout(
+    commit(send_upload(
+        session,
         "POST",
         &format!("{base}:multipartUploadComplete"),
         "application/json",
         b"{}",
-        Some(Duration::from_secs(60)),
+        Duration::from_secs(60),
     ))
 }
 

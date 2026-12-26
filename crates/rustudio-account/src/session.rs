@@ -1312,6 +1312,20 @@ impl Session {
         body: &[u8],
         timeout: Option<Duration>,
     ) -> Result<(u16, String)> {
+        let (status, _, text) = self.send_csrf_with_retry_after(method, url, content_type, body, timeout)?;
+        Ok((status, text))
+    }
+
+    /// The same, with the seconds of the reply's `Retry-After` between the
+    /// status and the text.
+    pub(crate) fn send_csrf_with_retry_after(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<(u16, Option<u64>, String)> {
         let started = Instant::now();
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
@@ -1334,6 +1348,7 @@ impl Session {
             let r = self.agent.run(req).map_err(send_error)?;
             self.apply_rotation(&r);
             let fresh = r.headers().get("x-csrf-token").and_then(|v| v.to_str().ok()).map(str::to_string);
+            let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
             let (status, text) = text_of(r).map_err(|e| Error(format!("{NO_ANSWER} ({e})")))?;
             match fresh {
                 Some(t) if status == 403 && !t.is_empty() && token.as_deref() != Some(t.as_str()) => {
@@ -1342,7 +1357,7 @@ impl Session {
                     }
                     continue;
                 }
-                _ => return Ok((status, text)),
+                _ => return Ok((status, retry_after, text)),
             }
         }
         Err(Error::new("Roblox kept refusing the CSRF token"))

@@ -1360,6 +1360,44 @@ fn upload_retry_delay(attempt: usize) -> Duration {
 
 const MAX_RETRIES: usize = 4;
 
+/// The longest `Retry-After` an upload waits for by itself. Past it, the
+/// person is told how long instead of watching a spinner. An estimate: what
+/// Studio does isn't known.
+const LONGEST_RATE_LIMIT_WAIT: u64 = 30;
+
+/// Sends one request of an upload. A rate limit (429) refuses it before
+/// anything happens, so it is sent again, a creation included, after the time
+/// Roblox asks for, or after 1, 2, 4 and 8 s when it doesn't say.
+pub(crate) fn send_upload(
+    session: &Session,
+    method: &str,
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, String)> {
+    let mut attempt = 0;
+    loop {
+        let (status, retry_after, text) =
+            session.send_csrf_with_retry_after(method, url, content_type, body, Some(timeout))?;
+        if status != 429 {
+            return Ok((status, text));
+        }
+        if let Some(seconds) = retry_after.filter(|s| *s > LONGEST_RATE_LIMIT_WAIT) {
+            let wait = match seconds.div_ceil(60) {
+                1 => "a minute".to_string(),
+                minutes => format!("{minutes} minutes"),
+            };
+            return Ok((status, format!("too many requests; Roblox asks to wait {wait}, then retry")));
+        }
+        if attempt == MAX_RETRIES {
+            return Ok((status, text));
+        }
+        std::thread::sleep(retry_after.map_or(upload_retry_delay(attempt), Duration::from_secs));
+        attempt += 1;
+    }
+}
+
 /// Asks how an upload is going. The upload is Roblox's by now, so a dropped
 /// connection, a server error or an unreadable answer is asked again instead
 /// of being reported as a failed upload.
@@ -1492,11 +1530,9 @@ fn upload_asset_inner_with_params(
         );
         let mut attempt = 0;
         loop {
-            let reply = session.send_csrf_with_timeout(method, &url, &content_type, &body, Some(Duration::from_secs(120)));
+            let reply = send_upload(session, method, &url, &content_type, &body, Duration::from_secs(120));
             let status = reply.as_ref().map_or(0, |(status, _)| *status);
-            // HTTP 429 is a pre-creation rate-limit rejection, so backing off
-            // and retrying it never duplicates an asset even with retry=false.
-            if ((retry && is_transient_upload_status(status)) || status == 429) && attempt < MAX_RETRIES {
+            if retry && status != 429 && is_transient_upload_status(status) && attempt < MAX_RETRIES {
                 std::thread::sleep(upload_retry_delay(attempt));
                 attempt += 1;
                 continue;
@@ -1588,7 +1624,7 @@ pub(crate) fn upload_place(
         )?
     } else {
         let (content_type, body) = asset_upload::multipart(&request, filename, mime, bytes);
-        let reply = session.send_csrf_with_timeout("PATCH", &url, &content_type, &body, Some(Duration::from_secs(120)));
+        let reply = send_upload(session, "PATCH", &url, &content_type, &body, Duration::from_secs(120));
         commit_reply(reply, CHECK_PLACE).map_err(error)?
     };
     let operation = asset_upload::wait_for_operation(
@@ -2923,6 +2959,37 @@ mod tests {
             .unwrap_err();
         assert_eq!(leak_err.0, "Asset upload failed");
         assert!(!leak_err.0.contains("mock-session"));
+    }
+
+    #[test]
+    fn a_rate_limit_waits_as_long_as_roblox_asks_or_says_how_long() {
+        let server = |wait: &'static str| {
+            let sends = std::sync::atomic::AtomicUsize::new(0);
+            MockServer::start(Arc::new(move |r| {
+                if r.method != "GET" && sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return MockReply::json(429, "{}").with_header("Retry-After", wait);
+                }
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"9","revisionId":"72","isPublished":true}}"#)
+            }))
+            .unwrap()
+        };
+        let short = server("1");
+        let started = std::time::Instant::now();
+        let version = api(&short, None).upload_place(28220420, 95206881, b"place", false, VersionType::Published).unwrap();
+        assert_eq!(version, 72);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        api(&server("1"), None).upload_asset("Decal", "Leaf", "", None, "leaf.png", "image/png", b"1234").unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+
+        let long = server("900");
+        for error in [
+            api(&long, None).upload_place(28220420, 95206881, b"place", false, VersionType::Published).unwrap_err(),
+            api(&server("900"), None).upload_asset("Decal", "Leaf", "", None, "leaf.png", "image/png", b"1234").unwrap_err(),
+        ] {
+            assert!(error.0.contains("15 minutes"), "{error}");
+        }
+        assert_eq!(long.requests().len(), 1);
     }
 
     #[test]
