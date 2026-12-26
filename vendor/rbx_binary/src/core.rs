@@ -109,12 +109,10 @@ pub trait RbxReadExt: Read {
     /// Read a UTF-8 encoded string encoded how Roblox model files encode
     /// strings. This function isn't always appropriate because Roblox's formats
     /// generally aren't dilligent about data being valid Unicode.
+    ///
+    /// rustudio: bytes that aren't UTF-8 are read as [`text_from_bytes`] says.
     fn read_string(&mut self) -> io::Result<String> {
-        let length = self.read_le_u32()?;
-        let mut value = String::with_capacity((length as usize).min(READ_AHEAD));
-        self.take(length as u64).read_to_string(&mut value)?;
-
-        Ok(value)
+        Ok(text_from_bytes(self.read_binary_string()?))
     }
 
     fn read_bool(&mut self) -> io::Result<bool> {
@@ -258,7 +256,7 @@ pub trait RbxWriteExt: Write {
     }
 
     fn write_string(&mut self, value: &str) -> io::Result<()> {
-        self.write_binary_string(value.as_bytes())
+        self.write_binary_string(&text_to_bytes(value))
     }
 
     fn write_bool(&mut self, value: bool) -> io::Result<()> {
@@ -442,6 +440,55 @@ impl<'db> PropertyDescriptors<'db> {
             _ => None,
         }
     }
+}
+
+/// The first of 128 private-use characters that stand for the bytes 0x80 to
+/// 0xff where a text isn't UTF-8 (U+10FE80 to U+10FEFF).
+const FIRST_RAW_BYTE: u32 = 0x10_FE80;
+
+fn raw_byte(c: char) -> Option<u8> {
+    let offset = (c as u32).checked_sub(FIRST_RAW_BYTE)?;
+    (offset < 0x80).then_some(0x80 + offset as u8)
+}
+
+/// rustudio: Roblox's strings are bytes, and a `String` is UTF-8. Each byte
+/// that isn't part of a character becomes a character that stands for it, and
+/// [`text_to_bytes`] gives the same bytes back. (The bytes of those characters
+/// themselves are read as if they weren't UTF-8, so nothing is ambiguous.)
+pub fn text_from_bytes(bytes: Vec<u8>) -> String {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(|c| raw_byte(c).is_some()) => return text,
+        Ok(text) => text.into_bytes(),
+        Err(e) => e.into_bytes(),
+    };
+    let mut text = String::with_capacity(bytes.len());
+    let stand_in = |b: u8| char::from_u32(FIRST_RAW_BYTE - 0x80 + b as u32).unwrap();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if raw_byte(c).is_some() {
+                text.extend(c.encode_utf8(&mut [0; 4]).bytes().map(stand_in));
+            } else {
+                text.push(c);
+            }
+        }
+        text.extend(chunk.invalid().iter().copied().map(stand_in));
+    }
+    text
+}
+
+/// The bytes that [`text_from_bytes`] read `text` from.
+pub fn text_to_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
+    if !text.chars().any(|c| raw_byte(c).is_some()) {
+        return text.as_bytes().into();
+    }
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match raw_byte(c) {
+            Some(b) => bytes.push(b),
+            None => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    bytes.into()
 }
 
 /// Find the superclass which contains the specified property,

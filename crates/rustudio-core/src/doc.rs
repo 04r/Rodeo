@@ -1030,6 +1030,43 @@ fn has_only_physics_data(inst: &rbx_dom_weak::Instance) -> bool {
     ) && !inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"))
 }
 
+/// The properties of `inst` that hold a Content made of an instance
+/// (`Content.fromObject`).
+fn object_contents(inst: &rbx_dom_weak::Instance) -> impl Iterator<Item = (Ustr, Ref)> + '_ {
+    inst.properties.iter().filter_map(|(key, value)| match value {
+        Variant::Content(content) => Some((*key, content.as_object()?)),
+        _ => None,
+    })
+}
+
+/// Tells in Output which Content values an XML save leaves empty. `lost` has
+/// the instance and the property of each.
+fn report_lost_contents(dom: &WeakDom, lost: &[(Ref, Ustr)]) {
+    const NAMED: usize = 10;
+    let mut names: Vec<String> = Vec::new();
+    for (r, property) in lost.iter().take(NAMED) {
+        let mut path = vec![property.to_string()];
+        let mut cur = dom.get_by_ref(*r);
+        while let Some(inst) = cur.filter(|i| i.referent() != dom.root_ref()) {
+            path.push(inst.name.clone());
+            cur = dom.get_by_ref(inst.parent());
+        }
+        path.reverse();
+        names.push(path.join("."));
+    }
+    let more = match lost.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    crate::studio_content::post(
+        true,
+        format!(
+            "Saved without a reference to an object, which XML files can't hold yet: {}{more}. Save as .rbxl to keep it.",
+            names.join(", ")
+        ),
+    );
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
@@ -1042,6 +1079,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let mut upgrade_unions = Vec::new();
     let mut terrain_physics_grids: Vec<(Ref, Vec<u8>)> = Vec::new();
     let mut texts = Vec::new();
+    let mut objects = Vec::new();
     let mut mesh_sizes = Vec::new();
     let mut constrained_values: Vec<(Ref, Variant)> = Vec::new();
     let dcv_cls = crate::ukey!("DoubleConstrainedValue");
@@ -1156,6 +1194,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                 if !found.is_empty() {
                     texts.push((cur, found));
                 }
+                objects.extend(object_contents(inst).map(|(key, target)| (cur, key, target)));
             } else {
                 if has_only_physics_data(inst) {
                     physics_data.push(cur);
@@ -1181,6 +1220,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         && upgrade_unions.is_empty()
         && terrain_physics_grids.is_empty()
         && texts.is_empty()
+        && objects.is_empty()
         && mesh_sizes.is_empty()
         && constrained_values.is_empty()
     {
@@ -1223,6 +1263,18 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             let empty = rbx_dom_weak::types::SharedString::new(Vec::new());
             inst.properties.insert(crate::ukey!("PhysicalConfigData"), Variant::SharedString(empty));
         }
+    }
+    // A limit: how Roblox writes an instance in a `<Content>` is not known (no
+    // file of Studio's with one was at hand), and rbx_xml panics on it
+    // (`todo!`, 3.0.1). The value is saved empty; a .rbxl has it.
+    for &(r, key, _) in &objects {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.insert(key, Variant::Content(rbx_dom_weak::types::Content::none()));
+        }
+    }
+    let lost: Vec<(Ref, Ustr)> = objects.iter().filter(|o| dom.get_by_ref(o.2).is_some()).map(|o| (o.0, o.1)).collect();
+    if !lost.is_empty() {
+        report_lost_contents(dom, &lost);
     }
     for (r, values) in texts {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
@@ -1479,6 +1531,50 @@ pub fn local_to_writer<W: std::io::Write>(
     }
 }
 
+/// Writes the control characters that XML doesn't allow as `&#1;`, as Studio
+/// does, and a carriage return as `&#13;`, which a parser would otherwise read
+/// as a line feed (XML 1.0, 2.11). rbx_xml writes the bytes themselves, also in
+/// CDATA sections, where a reference is only text: they are left as they are
+/// there.
+struct ControlsAsReferences<W> {
+    out: W,
+    /// How much of `<![CDATA[`, or of the `]]>` that ends it, came last.
+    seen: usize,
+    cdata: bool,
+}
+
+impl<W: std::io::Write> std::io::Write for ControlsAsReferences<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut from = 0;
+        for (i, &b) in buf.iter().enumerate() {
+            let mark: &[u8] = if self.cdata { b"]]>" } else { b"<![CDATA[" };
+            if b == mark[self.seen] {
+                self.seen += 1;
+                if self.seen == mark.len() {
+                    self.cdata = !self.cdata;
+                    self.seen = 0;
+                }
+                continue;
+            }
+            // (`]]]>` ends a section too.)
+            if !(self.cdata && self.seen == 2 && b == b']') {
+                self.seen = usize::from(b == mark[0]);
+            }
+            if b < 0x20 && !self.cdata && !matches!(b, b'\t' | b'\n') {
+                self.out.write_all(&buf[from..i])?;
+                write!(self.out, "&#{b};")?;
+                from = i + 1;
+            }
+        }
+        self.out.write_all(&buf[from..])?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// Serializes `refs` from `dom` to `out` in Roblox XML format, mirroring
 /// [`binary_to_writer`]'s defense-in-depth `Color3uint8 → Color3` normalization
 /// guard so XML place/model exports never fail on legacy rigs.
@@ -1492,6 +1588,7 @@ pub fn xml_to_writer<W: std::io::Write>(
     let options = rbx_xml::EncodeOptions::new()
         .reflection_database(serialize_db())
         .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown);
+    let out = ControlsAsReferences { out, seen: 0, cdata: false };
     if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
         return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
@@ -4041,11 +4138,11 @@ impl Document {
         let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
             || head.starts_with(b"<?xml");
         let mut dom = if xml {
-            let clean = strip_invalid_xml_char_refs(head);
+            let (clean, controls) = stand_in_for_xml_controls(head);
             let options = rbx_xml::DecodeOptions::new()
                 .reflection_database(db())
                 .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
-            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), options.clone()) {
+            let mut dom = match rbx_xml::from_reader(Cursor::new(clean.as_ref()), options.clone()) {
                 Ok(dom) => dom,
                 Err(first_err) => {
                     let escaped = escape_bare_ampersands(clean.as_ref());
@@ -4061,7 +4158,11 @@ impl Document {
                         }
                     }
                 }
+            };
+            if let Some(first) = controls {
+                restore_xml_controls(&mut dom, first);
             }
+            dom
         } else {
             let clean = strip_binary_signature_chunks(bytes);
             rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
@@ -8356,7 +8457,7 @@ mod studio_defaults_tests {
     }
 
     #[test]
-    fn decode_strips_invalid_xml_char_refs() {
+    fn decode_keeps_control_char_references() {
         let xml = concat!(
             "<roblox version=\"4\">\n",
             "  <Item class=\"HumanoidDescription\" referent=\"RBX0\">\n",
@@ -8380,7 +8481,7 @@ mod studio_defaults_tests {
         assert_eq!(inst.class, "HumanoidDescription");
         assert_eq!(inst.name, "Desc");
         match inst.properties.get(&"EmotesDataInternal".into()) {
-            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "abcde\tf\x7fg"),
+            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "a\x18b\x01c\x18d\0e\tf\x7fg"),
             other => panic!("unexpected EmotesDataInternal property: {other:?}"),
         }
         let script_ref = inst.children().first().copied().expect("script child must exist");
@@ -8392,42 +8493,143 @@ mod studio_defaults_tests {
     }
 }
 
-/// Strips XML 1.0-invalid numeric character references (such as `&#24;` from
-/// Roblox's XML writer in `EmotesDataInternal` or `Text` properties) outside
-/// CDATA sections so `rbx_xml`'s strict XML 1.0 parser can decode `.rbxlx`
-/// files produced by Roblox Studio. Borrows without copying when none exist.
-fn strip_invalid_xml_char_refs(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let mut out: Option<Vec<u8>> = None;
+/// The characters XML 1.0 leaves out, in the order of their stand-ins: the
+/// control characters at their own number, then U+FFFE and U+FFFF.
+fn xml_control(code: u32) -> Option<u8> {
+    match code {
+        0x09 | 0x0A | 0x0D => None,
+        0..=0x1F => Some(code as u8),
+        0xFFFE | 0xFFFF => Some((code - 0xFFFE) as u8 + 0x20),
+        _ => None,
+    }
+}
+
+/// `rbx_xml`'s strict XML 1.0 parser refuses a whole file for one control
+/// character, as a reference (`&#24;` from Roblox's XML writer in
+/// `EmotesDataInternal` or `Text` properties) or as it is. Each is replaced by
+/// one of 64 private-use characters, a run of them that the file doesn't use;
+/// [`restore_xml_controls`] puts them back, given the first of the run. Other
+/// references that stand for no character are left out. Borrows without
+/// copying when there are none.
+fn stand_in_for_xml_controls(bytes: &[u8]) -> (std::borrow::Cow<'_, [u8]>, Option<u32>) {
+    // U+10F000 to U+10FFFF, 64 to a third byte.
+    let mut free: Option<[u8; 3]> = None;
+    let mut stand_in = |buf: &mut Vec<u8>, control: u8| {
+        let run = free.get_or_insert_with(|| {
+            let used: std::collections::HashSet<u8> =
+                bytes.windows(3).filter(|w| w.starts_with(&[0xF4, 0x8F])).map(|w| w[2]).collect();
+            [0xF4, 0x8F, (0x80..0xC0).find(|b| !used.contains(b)).unwrap_or(0x80)]
+        });
+        buf.extend_from_slice(run);
+        buf.push(0x80 + control);
+    };
+    let mut out: Vec<u8> = Vec::new();
     let mut copied = 0usize;
+    let mut cdata = false;
+    // Whether the last element opened holds text, not base64.
+    let mut holds_text = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"<![CDATA[") {
-            if let Some(end_rel) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
-                i = i + 9 + end_rel + 3;
-            } else {
-                break;
-            }
-            continue;
-        }
-        if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'#') {
-            if let Some((end, valid)) = parse_xml_char_ref(bytes, i) {
-                if !valid {
-                    let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
-                    buf.extend_from_slice(&bytes[copied..i]);
-                    copied = end;
-                }
-                i = end;
+        let rest = &bytes[i..];
+        // The control character here, if any, and where the text goes on.
+        let (control, end) = match rest[0] {
+            b'<' if !cdata && rest.starts_with(b"<![CDATA[") => {
+                cdata = true;
+                i += 9;
                 continue;
             }
+            b']' if cdata && rest.starts_with(b"]]>") => {
+                cdata = false;
+                i += 3;
+                continue;
+            }
+            b'&' if !cdata && rest.get(1) == Some(&b'#') => match parse_xml_char_ref(bytes, i) {
+                Some((end, false)) => {
+                    let digits = std::str::from_utf8(&bytes[i + 2..end - 1]).unwrap_or_default();
+                    let code = match digits.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => digits.parse(),
+                    };
+                    (code.ok().and_then(xml_control), end)
+                }
+                Some((end, true)) => {
+                    i = end;
+                    continue;
+                }
+                None => {
+                    i += 1;
+                    continue;
+                }
+            },
+            b'<' if !cdata => {
+                holds_text = rest.starts_with(b"<string") || rest.starts_with(b"<ProtectedString");
+                i += 1;
+                continue;
+            }
+            // (The parser would make a line feed of it. Between elements and
+            // in base64 it is only layout.)
+            b'\r' if cdata && holds_text => (Some(b'\r'), i + 1),
+            b if b < 0x20 && xml_control(b.into()).is_some() => (Some(b), i + 1),
+            0xEF if rest.starts_with(&[0xEF, 0xBF, 0xBE]) => (Some(0x20), i + 3),
+            0xEF if rest.starts_with(&[0xEF, 0xBF, 0xBF]) => (Some(0x21), i + 3),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.extend_from_slice(&bytes[copied..i]);
+        if let Some(control) = control {
+            stand_in(&mut out, control);
         }
-        i += 1;
+        copied = end;
+        i = end;
     }
-    match out {
-        Some(mut buf) => {
-            buf.extend_from_slice(&bytes[copied..]);
-            std::borrow::Cow::Owned(buf)
+    if copied == 0 {
+        return (bytes.into(), None);
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    let first = free.map(|run| 0x10_F000 + u32::from(run[2] - 0x80) * 64);
+    (out.into(), first)
+}
+
+/// Undoes [`stand_in_for_xml_controls`] in the names and texts read.
+fn restore_xml_controls(dom: &mut WeakDom, first: u32) {
+    use rbx_dom_weak::types::{Content, ContentId};
+    let restore = |text: &str| -> Option<String> {
+        let control = |c: char| match (c as u32).checked_sub(first)? {
+            n @ 0..=0x1F => char::from_u32(n),
+            n @ 0x20..=0x21 => char::from_u32(0xFFFE + n - 0x20),
+            _ => None,
+        };
+        text.chars().any(|c| control(c).is_some()).then(|| text.chars().map(|c| control(c).unwrap_or(c)).collect())
+    };
+    let refs: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();
+    for r in refs {
+        let Some(inst) = dom.get_by_ref(r) else { continue };
+        let name = restore(&inst.name);
+        let values: Vec<(Ustr, Variant)> = inst
+            .properties
+            .iter()
+            .filter_map(|(key, value)| {
+                let value = match value {
+                    Variant::String(s) => restore(s)?.into(),
+                    Variant::ContentId(id) => ContentId::from(restore(id.as_str())?).into(),
+                    Variant::Content(content) => Content::from_uri(restore(content.as_uri()?)?).into(),
+                    _ => return None,
+                };
+                Some((*key, value))
+            })
+            .collect();
+        if name.is_none() && values.is_empty() {
+            continue;
         }
-        None => std::borrow::Cow::Borrowed(bytes),
+        let Some(inst) = dom.get_by_ref_mut(r) else { continue };
+        if let Some(name) = name {
+            inst.name = name;
+        }
+        for (key, value) in values {
+            inst.properties.insert(key, value);
+        }
     }
 }
 
@@ -9179,6 +9381,13 @@ fn normalize_content_inner(raw: &str, allow_uri: bool) -> (String, bool) {
             {
                 return (format!("<url>{}</url>", c.inner), false);
             }
+        }
+        // An object, by what the binary format has: see `serialization_snapshot`.
+        if let Some(c) = children.iter().find(|c| !["null", "url", "uri"].iter().any(|n| c.name.eq_ignore_ascii_case(n))) {
+            crate::studio_content::post(
+                true,
+                format!("Opened with an empty Content where the file has <{}>, which can't be read yet.", c.name),
+            );
         }
         return ("<null></null>".to_string(), false);
     }

@@ -567,20 +567,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             // default name. This should be rare: effectively never!
 
             for instance in instances {
-                let binary_string = chunk.read_binary_string()?;
-                let value = match std::str::from_utf8(&binary_string) {
-                    Ok(value) => value.to_owned(),
-                    Err(_) => {
-                        log::warn!(
-                            "Performing lossy string conversion on property {}.{} because it did not contain UTF-8.
-This may cause unexpected or broken behavior in your final results if you rely on this property being non UTF-8.",
-                            type_name,
-                            prop_name
-                        );
-
-                        String::from_utf8_lossy(binary_string.as_ref()).into_owned()
-                    }
-                };
+                let value = chunk.read_string()?;
                 instance.builder.set_name(value);
             }
 
@@ -608,20 +595,7 @@ This may cause unexpected or broken behavior in your final results if you rely o
             Type::String => match canonical_type {
                 VariantType::String => {
                     for instance in instances {
-                        let binary_string = chunk.read_binary_string()?;
-                        let value = match std::str::from_utf8(&binary_string) {
-                            Ok(value) => value.to_owned(),
-                            Err(_) => {
-                                log::warn!(
-                            "Performing lossy string conversion on property {}.{} because it did not contain UTF-8.
-This may cause unexpected or broken behavior in your final results if you rely on this property being non UTF-8.",
-                                    type_name,
-                                    property.name
-                                );
-
-                                String::from_utf8_lossy(&binary_string).into_owned()
-                            }
-                        };
+                        let value = chunk.read_string()?;
 
                         add_property(&mut col, instance, value.into());
                     }
