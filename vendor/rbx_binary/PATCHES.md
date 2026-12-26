@@ -5,7 +5,8 @@ Vendored from crates.io (`rbx_binary` 3.0.1, part of
 upstream's license). Used through `[patch.crates-io]` in the root
 `Cargo.toml`.
 
-Changes, all in `src/deserializer/state.rs` (plus removing unused `benches/`):
+Changes, in `src/deserializer/` where not said otherwise (plus removing unused
+`benches/`):
 
 - Streaming class-level `PropTemplate` sharing (`PropColumn` / `TypeInfo::template_entries`):
   samples each `PROP` chunk on the fly, pulls the dominant property value per
@@ -17,6 +18,11 @@ Changes, all in `src/deserializer/state.rs` (plus removing unused `benches/`):
   chunks preserve last-writer-wins semantics.
 - Respects `RUSTUDIO_NO_SHARE_PROPS` to disable streaming template sharing for
   diagnostics.
+- A damaged or cut file is an error, never a panic or an allocation of the size
+  the file claims: chunk lengths (`src/chunk.rs`), array and string lengths
+  (`src/core.rs`), Content values, and PRNT chunks that name unknown instances
+  or place one twice. Tests: `damaged_binary_files_are_errors` in
+  `crates/rustudio-core/src/doc.rs`.
 
 Why: Decoding 1M+ instance `.rbxl` places allocated ~4–5 GiB of duplicate
 per-instance property vectors before `WeakDom::share_properties()` could run,

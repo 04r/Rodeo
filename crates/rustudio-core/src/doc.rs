@@ -8300,6 +8300,39 @@ mod studio_defaults_tests {
         assert_eq!(inst.name, "SignedAnim");
     }
 
+    /// A download that stopped half way, a bad disk: opening the file says so.
+    /// (A panic there closed rustudio, with the work in the open place.)
+    #[test]
+    fn damaged_binary_files_are_errors() {
+        use rbx_dom_weak::types::*;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let model = dom.insert(root, InstanceBuilder::new("Model"));
+        let part = dom.insert(model, InstanceBuilder::new("Part").with_property("Color", Color3uint8::new(1, 2, 3)));
+        dom.insert(part, InstanceBuilder::new("Decal").with_property("ColorMapContent", Content::from_uri("rbxassetid://1")));
+        dom.insert(part, InstanceBuilder::new("ObjectValue").with_property("Value", part));
+        let points = vec![NumberSequenceKeypoint::new(0.0, 1.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)];
+        dom.insert(part, InstanceBuilder::new("ParticleEmitter").with_property("Size", NumberSequence { keypoints: points }));
+        let tops = dom.root().children().to_vec();
+        for compression in [rbx_binary::CompressionType::None, rbx_binary::CompressionType::Lz4, rbx_binary::CompressionType::Zstd] {
+            let mut file = Vec::new();
+            rbx_binary::Serializer::new().compression_type(compression).serialize(&mut file, &dom, &tops).unwrap();
+            assert_eq!(Document::decode(&file).unwrap().len(), dom.len());
+            // (The last chunk only says the file is whole: 16 + 9 bytes.)
+            for len in 0..file.len() - 25 {
+                assert!(Document::decode(&file[..len]).is_err(), "{len} of {} bytes", file.len());
+            }
+            // Any one byte wrong: an error, or a place with that in it.
+            for at in 0..file.len() {
+                for bad in [0x00, 0x01, 0x7f, 0xff] {
+                    let mut damaged = file.clone();
+                    damaged[at] = bad;
+                    let _ = Document::decode(&damaged);
+                }
+            }
+        }
+    }
+
     #[test]
     fn try_paste_reports_decode_errors_and_inserts_valid_models() {
         let mut doc = Document::new_place();
