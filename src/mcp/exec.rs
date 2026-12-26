@@ -61,6 +61,39 @@ fn class_exists(class: &str) -> bool {
     rustudio_core::doc::db().classes.contains_key(class)
 }
 
+/// How long a shot waits for the view to be drawn, then to load.
+const VIEW_WAIT: Duration = Duration::from_secs(if cfg!(target_arch = "wasm32") { 12 } else { 20 });
+pub(crate) const NOT_DRAWN: &str = "The 3D view isn't being drawn, so there is no new picture of it: the window is hidden or minimised, or another tab is in front of the 3D view. Show the view and retry.";
+
+/// Counts the pictures really drawn on the view in front. `Game::frame_no`
+/// won't do: a hidden window's ticks, and frames with another tab over the
+/// view, count in it.
+pub(crate) struct DrawnViews {
+    /// The last picture: whose (None: the main view), a number that changes
+    /// when it is drawn again, and its size.
+    last: Option<(Option<u64>, u64, [u32; 2])>,
+    count: u64,
+    /// `Game::frame_no` when it was seen.
+    frame: u64,
+    /// When it was seen, or a new one last asked for.
+    at: Instant,
+}
+
+impl Default for DrawnViews {
+    fn default() -> Self {
+        DrawnViews { last: None, count: 0, frame: 0, at: Instant::now() }
+    }
+}
+
+impl DrawnViews {
+    /// `stamp` is None when the view isn't drawn.
+    fn tick(&mut self, stamp: Option<(Option<u64>, u64, [u32; 2])>, frame: u64) {
+        if stamp.is_some() && stamp != self.last {
+            *self = DrawnViews { last: stamp, count: self.count + 1, frame, at: Instant::now() };
+        }
+    }
+}
+
 impl Editor {
     pub(crate) fn mcp_call(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
@@ -81,7 +114,8 @@ impl Editor {
                     requested: false,
                     settled: false,
                     asked: Instant::now(),
-                    after: self.game.frame_no,
+                    after: self.mcp_views_asked(),
+                    aimed: false,
                     #[cfg(target_arch = "wasm32")]
                     readback: None,
                 },
@@ -133,7 +167,8 @@ impl Editor {
                         requested: false,
                         settled: false,
                         asked: Instant::now(),
-                        after: self.game.frame_no,
+                        after: self.mcp_views_asked(),
+                        aimed: true,
                         #[cfg(target_arch = "wasm32")]
                         readback: None,
                     },
@@ -1424,18 +1459,21 @@ impl Editor {
         let (eye, at) = poses[0];
         self.aim_camera(eye, at);
         let wait = Duration::from_secs(60 + 3 * poses.len() as u64);
-        Ok(Step::Wait(Op::ShotPath { poses, dir, next: 0, after: self.game.frame_no }, wait))
+        Ok(Step::Wait(Op::ShotPath { poses, dir, next: 0, after: self.mcp_views_asked() }, wait))
     }
 
     /// One `shot_path` step: saves the pose on screen once it is drawn, then
     /// moves to the next; the summary when the last is saved.
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot_path(&mut self, ctx: &egui::Context, poses: &[(glam::Vec3, glam::Vec3)], dir: &Path, next: &mut usize, after: &mut u64) -> Option<ToolResult> {
-        if self.app_suspended || self.game.frame_no < *after + 2 {
+        if self.app_suspended || !self.mcp_new_view(*after + 2) {
+            if !self.app_suspended && self.mcp.views.at.elapsed() > VIEW_WAIT {
+                return Some(ToolResult::error(format!("shot_path stopped after {next} of {} frames (saved in {}): {NOT_DRAWN}", poses.len(), dir.display())));
+            }
             ctx.request_repaint();
             return None;
         }
-        let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+        let frame = self.mcp_read_view(|r, rs| r.read_frame(rs));
         let Some((w, h, mut rgba)) = frame else {
             return Some(ToolResult::error("The view's pixels couldn't be read back"));
         };
@@ -1450,11 +1488,12 @@ impl Editor {
         }
         *next += 1;
         if *next == poses.len() {
-            return Some(ToolResult::text(format!("{} frames of {w}x{h} saved to {}", poses.len(), dir.display())));
+            let note = self.mcp_client_camera_note().unwrap_or_default();
+            return Some(ToolResult::text(format!("{} frames of {w}x{h} saved to {}{note}", poses.len(), dir.display())));
         }
         let (eye, at) = poses[*next];
         self.aim_camera(eye, at);
-        *after = self.game.frame_no;
+        *after = self.mcp_views_asked();
         ctx.request_repaint();
         None
     }
@@ -1955,12 +1994,16 @@ impl Editor {
                 Some(r)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Shot { save, requested, settled, asked, after } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after),
+            Op::Shot { save, requested, settled, asked, after, aimed } => {
+                let shot = self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after);
+                shot.map(|r| self.mcp_shot_note(r, *aimed))
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Op::ShotPath { poses, dir, next, after } => self.mcp_poll_shot_path(ctx, poses, dir, next, after),
             #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, after, readback } => {
-                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, *after, readback)
+            Op::Shot { save, requested, settled, asked, after, aimed, readback } => {
+                let shot = self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, *after, readback);
+                shot.map(|r| self.mcp_shot_note(r, *aimed))
             }
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
@@ -2282,6 +2325,77 @@ impl Editor {
         }
     }
 
+    /// The client in front in Play when each has a view of its own (a tab or
+    /// a window): the focused one, or the one shown in place of the server
+    /// while the window itself has no focus.
+    fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
+        let play = self.game.play.as_ref().filter(|p| p.multi_window)?;
+        let shown = || self.ui.play_client_main_drawn.first().copied().filter(|_| !self.ui.play_server_drawn);
+        play.client_windows.get(self.game.focused_play_client().or_else(shown)?)
+    }
+
+    /// Whether the client in front still waits for meshes of its own.
+    fn mcp_client_loading(&self) -> bool {
+        self.mcp_front_client().is_some_and(|c| !c.draw_cache.waiting.is_empty() || c.draw_cache.has_deferred())
+    }
+
+    /// Notes the picture on the view in front, when it is a new one.
+    fn mcp_views_tick(&mut self) {
+        let stamp = match self.mcp_front_client() {
+            Some(c) => Some((Some(c.client_id), c.painted_frames as u64, c.last_paint_size)),
+            None => self.hud.viewport_drawn.then_some((None, self.game.frame_no, [0; 2])),
+        };
+        self.mcp.views.tick(stamp, self.game.frame_no);
+    }
+
+    /// Starts waiting for new pictures of the view: how many there were.
+    fn mcp_views_asked(&mut self) -> u64 {
+        self.mcp_views_tick();
+        self.mcp.views.at = Instant::now();
+        self.mcp.views.count
+    }
+
+    /// Whether this frame drew the view in front, and `count` pictures of it
+    /// have been seen.
+    pub(crate) fn mcp_new_view(&mut self, count: u64) -> bool {
+        self.mcp_views_tick();
+        self.mcp.views.count >= count && self.mcp.views.frame == self.game.frame_no
+    }
+
+    /// Reads the view in front, as last drawn, with `read`.
+    pub(crate) fn mcp_read_view<T>(
+        &mut self,
+        read: impl FnOnce(&rustudio_render::render::Renderer, &egui_wgpu::RenderState) -> Option<T>,
+    ) -> Option<T> {
+        let slot = self.mcp_front_client().map(|c| c.client_id);
+        let (r, rs) = self.game.renderer.as_mut().zip(self.game.render_state.as_ref())?;
+        let Some(slot) = slot else { return read(r, rs) };
+        // A client's picture is in its own slot, the main one being the server's.
+        r.extra_viewport_size(slot)?;
+        // (the frame's commands are submitted before its buffers are swapped)
+        rustudio_render::render_thread::wait();
+        r.begin_extra_viewport(&rs.device, slot);
+        let out = read(r, rs);
+        r.end_extra_viewport(slot);
+        out
+    }
+
+    /// What `frame_shot` and `shot_path` say when a client is in front: its
+    /// camera is the game's, so theirs isn't the one in the picture.
+    fn mcp_client_camera_note(&self) -> Option<&'static str> {
+        (self.mcp_front_client().is_some() || self.mcp_view() == Some("client")).then_some(
+            " (this is the client's view, whose camera the game moves: the camera asked for only applies to the server's view; put that in front, or stop Play)",
+        )
+    }
+
+    fn mcp_shot_note(&self, mut r: ToolResult, aimed: bool) -> ToolResult {
+        let note = self.mcp_client_camera_note().filter(|_| aimed && !r.is_error);
+        if let (Some(note), Some(J::String(text))) = (note, r.content.last_mut().and_then(|c| c.get_mut("text"))) {
+            text.push_str(note);
+        }
+        r
+    }
+
     fn mcp_inspect_pixel(&mut self, a: &J) -> R<Step> {
         if self.app_suspended {
             return Err("Rustudio is in the background; bring it to the foreground and retry".into());
@@ -2328,7 +2442,12 @@ impl Editor {
         if !*requested {
             // read_frame returns the last frame drawn: wait for two drawn after
             // the request, so a change made in the same call is in it.
-            if self.game.frame_no < after + 2 {
+            let new = self.mcp_new_view(after + 2);
+            if !new && self.mcp.views.at.elapsed() > VIEW_WAIT {
+                return Some(ToolResult::error(NOT_DRAWN));
+            }
+            let loading = self.mcp_client_loading();
+            if !new || (loading && asked.elapsed() < VIEW_WAIT) {
                 ctx.request_repaint();
                 return None;
             }
@@ -2345,10 +2464,13 @@ impl Editor {
                 return None;
             }
             *requested = true;
-            *settled = ready;
-            let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+            *settled = ready && !loading;
+            let direct = self.mcp_read_view(|r, rs| r.read_frame(rs));
             if let Some((w, h, rgba)) = direct {
                 return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
+            }
+            if self.mcp_front_client().is_some() {
+                return Some(ToolResult::error("The client's view couldn't be read back"));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             return None;
@@ -2384,7 +2506,12 @@ impl Editor {
         readback: &mut Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     ) -> Option<ToolResult> {
         if !*requested {
-            if self.game.frame_no < after + 2 {
+            let new = self.mcp_new_view(after + 2);
+            if !new && self.mcp.views.at.elapsed() > VIEW_WAIT {
+                return Some(ToolResult::error(NOT_DRAWN));
+            }
+            let loading = self.mcp_client_loading();
+            if !new || (loading && asked.elapsed() < VIEW_WAIT) {
                 ctx.request_repaint();
                 return None;
             }
@@ -2401,13 +2528,8 @@ impl Editor {
                 return None;
             }
             *requested = true;
-            *settled = ready;
-            let rx = self
-                .game
-                .renderer
-                .as_ref()
-                .zip(self.game.render_state.as_ref())
-                .and_then(|(r, rs)| r.read_frame_async(rs));
+            *settled = ready && !loading;
+            let rx = self.mcp_read_view(|r, rs| r.read_frame_async(rs));
             match rx {
                 Some(rx) => {
                     *readback = Some(rx);
@@ -2948,6 +3070,88 @@ mod tests {
 
         let ok = app.ed.mcp_shot_path(&json!({ "poses": poses, "dir": dir.to_string_lossy(), "overwrite": true }));
         assert!(matches!(ok, Ok(Step::Wait(Op::ShotPath { .. }, _))), "expected ShotPath with overwrite=true");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A window with one Play client, whose tab covers the server's.
+    fn client_in_front(ctx: &egui::Context) -> crate::app::RustudioApp {
+        let mut app = crate::app::RustudioApp::new_in(ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.start_play_multi(1);
+        let s = app.ed.game.play.as_mut().expect("play session");
+        s.multi_window = true;
+        s.client_windows = vec![rustudio_player::play::ClientWindowState::new(7, "Player1".into())];
+        s.focused_client = Some(0);
+        app
+    }
+
+    #[test]
+    fn the_view_in_front_is_the_clients_or_the_servers() {
+        let ctx = egui::Context::default();
+        let mut app = client_in_front(&ctx);
+        let ed = &mut app.ed;
+        let front = |ed: &crate::app::Editor| ed.mcp_front_client().map(|c| c.client_id);
+        assert_eq!(front(ed), Some(7));
+        assert!(ed.mcp_client_camera_note().is_some());
+        // The window lost the focus: the client is still what shows...
+        ed.game.play.as_mut().unwrap().focused_client = None;
+        ed.ui.play_client_main_drawn = vec![0];
+        ed.ui.play_server_drawn = false;
+        assert_eq!(front(ed), Some(7));
+        // ... unless the server's view is beside it.
+        ed.ui.play_server_drawn = true;
+        assert_eq!(front(ed), None);
+        assert!(ed.mcp_client_camera_note().is_none());
+        // One view for all (phones): it is the main one.
+        let s = ed.game.play.as_mut().unwrap();
+        (s.multi_window, s.focused_client) = (false, Some(0));
+        assert_eq!(front(ed), None);
+        ed.stop_play();
+        assert_eq!(front(ed), None);
+    }
+
+    #[test]
+    fn a_client_that_is_not_painted_has_no_new_view() {
+        let ctx = egui::Context::default();
+        let mut app = client_in_front(&ctx);
+        let ed = &mut app.ed;
+        let after = ed.mcp_views_asked();
+        // The server's frames go on behind it.
+        for _ in 0..5 {
+            ed.game.frame_no += 1;
+            ed.hud.viewport_drawn = true;
+            assert!(!ed.mcp_new_view(after + 1));
+        }
+        ed.game.frame_no += 1;
+        ed.game.play.as_mut().unwrap().client_windows[0].painted_frames += 1;
+        assert!(ed.mcp_new_view(after + 1));
+        ed.stop_play();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_hidden_window_gives_an_error_not_an_old_picture() {
+        use crate::mcp::Step;
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let dir = std::env::temp_dir().join(format!("rustudio-hidden-shot-test-{}", std::process::id()));
+        let path = json!({ "poses": [{ "position": [0, 10, 20], "look_at": [0, 0, 0] }], "dir": dir.to_string_lossy() });
+        for (tool, args) in [("screenshot", json!({})), ("frame_shot", json!({ "point": [0, 0, 0] })), ("shot_path", path)] {
+            // As a drawn frame, then as `hidden_tick`, leave them.
+            ed.game.frame_no += 1;
+            ed.hud.viewport_drawn = true;
+            let Step::Wait(mut op, _) = ed.mcp_call(&ctx, tool, &args) else { panic!("{tool} should wait") };
+            ed.hud.viewport_drawn = false;
+            for _ in 0..5 {
+                ed.game.frame_no += 1;
+                assert!(ed.mcp_poll(&mut op, &ctx).is_none(), "{tool}");
+            }
+            ed.mcp.views.at = super::Instant::now() - super::VIEW_WAIT - super::Duration::from_secs(1);
+            let r = ed.mcp_poll(&mut op, &ctx).expect("an answer");
+            assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("isn't being drawn"), "{tool}: {:?}", r.content);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no picture saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
