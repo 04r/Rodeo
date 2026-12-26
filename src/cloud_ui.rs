@@ -169,7 +169,7 @@ impl Downloaded {
 
 fn save_error_advice(error: String) -> String {
     let lower = error.to_ascii_lowercase();
-    if ["timeout", "timed out", "dns", "lookup address", "address lookup", "name resolution", "failed to lookup"]
+    if ["could not reach roblox", "roblox did not confirm it", "timeout", "timed out", "dns", "lookup address", "address lookup", "name resolution", "failed to lookup"]
         .iter().any(|needle| lower.contains(needle))
     {
         format!("{error}\nUse File > Save to File As… to keep a local copy now. Check your connection and the latest Roblox version before retrying.")

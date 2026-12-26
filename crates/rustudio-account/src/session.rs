@@ -646,6 +646,27 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// Starts the error of a request that reached Roblox but got no usable
+/// answer: what it asked for may be done.
+pub(crate) const NO_ANSWER: &str = "No answer from Roblox";
+
+/// Tells a request that never left this computer from one whose answer is
+/// missing.
+fn send_error(e: ureq::Error) -> Error {
+    use std::io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable};
+    use ureq::{Error as E, Timeout};
+    let never_left = match &e {
+        E::HostNotFound | E::ConnectionFailed | E::ConnectProxyFailed(_) | E::InvalidProxyUrl | E::BadUri(_) => true,
+        E::Timeout(at) => matches!(at, Timeout::Resolve | Timeout::Connect),
+        E::Io(e) => {
+            matches!(e.kind(), AddrNotAvailable | ConnectionRefused | HostUnreachable | NetworkDown | NetworkUnreachable)
+                || e.to_string().contains("lookup address")
+        }
+        _ => false,
+    };
+    Error(format!("{} ({e})", if never_left { "Could not reach Roblox" } else { NO_ANSWER }))
+}
+
 /// A reply body read as text (bounded), with its status.
 fn text_of(mut r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
     let status = r.status().as_u16();
@@ -1310,10 +1331,10 @@ impl Session {
                 }
                 req = self.agent.configure_request(req).timeout_global(Some(remaining)).build();
             }
-            let r = self.agent.run(req)?;
+            let r = self.agent.run(req).map_err(send_error)?;
             self.apply_rotation(&r);
             let fresh = r.headers().get("x-csrf-token").and_then(|v| v.to_str().ok()).map(str::to_string);
-            let (status, text) = text_of(r)?;
+            let (status, text) = text_of(r).map_err(|e| Error(format!("{NO_ANSWER} ({e})")))?;
             match fresh {
                 Some(t) if status == 403 && !t.is_empty() && token.as_deref() != Some(t.as_str()) => {
                     if let Ok(mut g) = self.csrf.lock() {

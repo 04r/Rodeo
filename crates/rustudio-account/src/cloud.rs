@@ -330,6 +330,40 @@ fn refusal(status: u16, body: &str) -> String {
     crate::delivery::refusal(status, body, error_message(body))
 }
 
+const UNCONFIRMED: &str = "Roblox did not confirm it";
+const CHECK_PLACE: &str = "It may have gone through: look at the place's version history before trying again.";
+const CHECK_ASSET: &str = "It may have gone through: look for it in Creator Dashboard before trying again, or you may get a second one.";
+const CHECK_EXPERIENCE: &str = "It may have been created: look for it in your experiences before trying again, or you may get a second one.";
+
+/// Whether a save, publish, upload or creation that failed with `error` may
+/// have gone through all the same.
+pub fn is_unconfirmed(error: &str) -> bool {
+    error.contains(UNCONFIRMED)
+}
+
+fn unconfirmed(why: &str, check: &str) -> String {
+    let why: String = why.chars().take(120).collect();
+    format!("{UNCONFIRMED} ({why}). {check}")
+}
+
+/// The answer to the one request that makes a version, an asset or an
+/// experience. A lost answer or a server error may follow a success.
+fn commit_reply(reply: Result<(u16, String)>, check: &str) -> std::result::Result<String, String> {
+    match reply {
+        Ok((200..=299, body)) => Ok(body),
+        Ok((status, body)) if status == 408 || status >= 500 => Err(unconfirmed(&refusal(status, &body), check)),
+        Ok((status, body)) => Err(refusal(status, &body)),
+        Err(e) if e.0.starts_with(crate::session::NO_ANSWER) => Err(unconfirmed(&e.0, check)),
+        Err(e) => Err(e.0),
+    }
+}
+
+/// An error while an accepted upload is processed: only Roblox saying it
+/// failed means that it did.
+fn while_processing(detail: String, check: &str) -> String {
+    if detail.starts_with("Upload operation failed") { detail } else { unconfirmed(&detail, check) }
+}
+
 const BASEPLATE_TEMPLATE_ID: u64 = 95206881;
 
 /// The new universe ID, its start place ID, and why its name or description
@@ -350,14 +384,7 @@ pub(crate) fn create_experience(
     if let Some(group) = group {
         url.push_str(&format!("?groupId={group}"));
     }
-    let text = write_json(
-        session,
-        "POST",
-        &url,
-        "Create experience",
-        json!({ "templatePlaceId": BASEPLATE_TEMPLATE_ID }),
-    )?;
-    let reply = json(&text).unwrap_or_default();
+    let reply = create_from_template(session, &url, "Create experience")?;
     let universe = created_id(&reply, "universeId", "Create experience")?;
     let place = created_id(&reply, "rootPlaceId", &format!("Create experience {universe}"))?;
 
@@ -386,14 +413,8 @@ pub(crate) fn create_place(
         return Err(Error::new("Select an experience for the new place"));
     }
 
-    let text = write_json(
-        session,
-        "POST",
-        &format!("{}/universes/v1/user/universes/{universe}/places", ep.apis),
-        "Create place",
-        json!({ "templatePlaceId": BASEPLATE_TEMPLATE_ID }),
-    )?;
-    let reply = json(&text).unwrap_or_default();
+    let url = format!("{}/universes/v1/user/universes/{universe}/places", ep.apis);
+    let reply = create_from_template(session, &url, "Create place")?;
     let place = created_id(&reply, "placeId", "Create place")?;
 
     let named = write_json(
@@ -430,12 +451,19 @@ pub(crate) fn rename_place(
     Ok(())
 }
 
+fn create_from_template(session: &Session, url: &str, action: &str) -> Result<Value> {
+    let body = json!({ "templatePlaceId": BASEPLATE_TEMPLATE_ID }).to_string();
+    let text = commit_reply(session.send_csrf("POST", url, "application/json", body.as_bytes()), CHECK_EXPERIENCE)
+        .map_err(|why| Error::new(format!("{action} failed: {why}")))?;
+    Ok(json(&text).unwrap_or_default())
+}
+
 fn created_id(reply: &Value, field: &str, action: &str) -> Result<u64> {
     reply
         .get(field)
         .and_then(Value::as_u64)
         .filter(|&id| id != 0)
-        .ok_or_else(|| Error::new(format!("{action} succeeded but Roblox did not return a valid {field}")))
+        .ok_or_else(|| Error::new(format!("{action}: {}", unconfirmed(&format!("no {field} in its answer"), CHECK_EXPERIENCE))))
 }
 
 fn write_json(
@@ -1335,12 +1363,7 @@ const MAX_RETRIES: usize = 4;
 /// Asks how an upload is going. The upload is Roblox's by now, so a dropped
 /// connection, a server error or an unreadable answer is asked again instead
 /// of being reported as a failed upload.
-fn poll_operation(
-    session: &Session,
-    url: &str,
-    check_reply: impl Fn(u16, String) -> Result<String>,
-    error: impl Fn(String) -> Error,
-) -> Result<String> {
+fn poll_operation(session: &Session, url: &str, lost: impl Fn(String) -> Error) -> Result<String> {
     let mut attempt = 0;
     loop {
         let reply = session.get_with_timeout(url, Some(Duration::from_secs(20)));
@@ -1355,8 +1378,9 @@ fn poll_operation(
             continue;
         }
         return match reply {
-            Ok((status, body)) => check_reply(status, body),
-            Err(e) => Err(error(e.0)),
+            Ok((200..=299, body)) => Ok(body),
+            Ok((status, body)) => Err(lost(refusal(status, &body))),
+            Err(e) => Err(lost(e.0)),
         };
     }
 }
@@ -1452,6 +1476,7 @@ fn upload_asset_inner_with_params(
             chunk_size,
             error,
             check_reply,
+            |reply| commit_reply(reply, CHECK_ASSET).map_err(error),
         )?
     } else {
         let (content_type, body) = asset_upload::multipart_with_params(
@@ -1463,9 +1488,8 @@ fn upload_asset_inner_with_params(
         );
         let mut attempt = 0;
         loop {
-            let (status, text) = session
-                .send_csrf_with_timeout(method, &url, &content_type, &body, Some(Duration::from_secs(120)))
-                .map_err(|e| error(e.0))?;
+            let reply = session.send_csrf_with_timeout(method, &url, &content_type, &body, Some(Duration::from_secs(120)));
+            let status = reply.as_ref().map_or(0, |(status, _)| *status);
             // HTTP 429 is a pre-creation rate-limit rejection, so backing off
             // and retrying it never duplicates an asset even with retry=false.
             if ((retry && is_transient_upload_status(status)) || status == 429) && attempt < MAX_RETRIES {
@@ -1473,14 +1497,14 @@ fn upload_asset_inner_with_params(
                 attempt += 1;
                 continue;
             }
-            break check_reply(status, text)?;
+            break commit_reply(reply, CHECK_ASSET).map_err(error)?;
         }
     };
     let operation = asset_upload::wait_for_operation(
         &initial,
         &format!("{apis}{OPERATIONS_PATH}"),
-        |poll_url| poll_operation(session, poll_url, check_reply, error),
-        error,
+        |url| poll_operation(session, url, |why| error(unconfirmed(&why, CHECK_ASSET))),
+        |detail| error(while_processing(detail, CHECK_ASSET)),
     )?;
     let parse_u64 = |ptr: &str| {
         operation
@@ -1556,19 +1580,18 @@ pub(crate) fn upload_place(
             bytes,
             error,
             check_reply,
+            |reply| commit_reply(reply, CHECK_PLACE).map_err(error),
         )?
     } else {
         let (content_type, body) = asset_upload::multipart(&request, filename, mime, bytes);
-        let (status, text) = session
-            .send_csrf_with_timeout("PATCH", &url, &content_type, &body, Some(Duration::from_secs(120)))
-            .map_err(|e| error(e.0))?;
-        check_reply(status, text)?
+        let reply = session.send_csrf_with_timeout("PATCH", &url, &content_type, &body, Some(Duration::from_secs(120)));
+        commit_reply(reply, CHECK_PLACE).map_err(error)?
     };
     let operation = asset_upload::wait_for_operation(
         &initial,
         &format!("{apis}{OPERATIONS_PATH}"),
-        |url| poll_operation(session, url, check_reply, error),
-        error,
+        |url| poll_operation(session, url, |why| error(unconfirmed(&why, CHECK_PLACE))),
+        |detail| error(while_processing(detail, CHECK_PLACE)),
     )?;
     let version = operation
         .pointer("/response/revisionId")
@@ -2259,6 +2282,49 @@ mod tests {
         let text = String::from_utf8_lossy(&request.body);
         let (_, data) = text.split_once("\r\n\r\n").unwrap();
         serde_json::from_str(data.split_once("\r\n").unwrap().0).unwrap()
+    }
+
+    #[test]
+    fn an_unanswered_upload_says_it_may_have_gone_through() {
+        for trouble in 0..4 {
+            let server = MockServer::start(Arc::new(move |_| match trouble {
+                // The connection drops without an answer.
+                0 => std::panic::resume_unwind(Box::new(())),
+                1 => MockReply::json(504, "{}"),
+                2 => MockReply::json(200, ""),
+                _ => MockReply::json(200, "<html>Welcome</html>"),
+            }))
+            .unwrap();
+            let a = api(&server, None);
+            let place = a.upload_place(28220420, 95206881, b"place", false, VersionType::Published).unwrap_err();
+            assert!(is_unconfirmed(&place.0), "case {trouble}: {place}");
+            assert!(place.0.contains("version history before trying again"), "case {trouble}: {place}");
+            let asset = a.upload_asset("Decal", "Leaf", "", None, "leaf.png", "image/png", b"1234").unwrap_err();
+            let experience = create_experience(&a.session, &a.ep, "New", "", None).unwrap_err();
+            for error in [asset, experience] {
+                assert!(is_unconfirmed(&error.0), "case {trouble}: {error}");
+                assert!(error.0.contains("or you may get a second one."), "case {trouble}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_upload_that_never_left_or_was_refused_is_not_called_unconfirmed() {
+        let refusing = MockServer::start(Arc::new(|_| MockReply::json(403, "{}"))).unwrap();
+        let mut offline = api(&refusing, None);
+        // A port nothing listens on.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        offline.ep = Endpoints::mock(&format!("http://{free}"));
+        for (a, expected) in [(offline, "Could not reach Roblox"), (api(&refusing, None), "isn't allowed")] {
+            for error in [
+                a.upload_place(28220420, 95206881, b"place", false, VersionType::Published).unwrap_err(),
+                a.upload_asset("Decal", "Leaf", "", None, "leaf.png", "image/png", b"1234").unwrap_err(),
+                create_experience(&a.session, &a.ep, "New", "", None).unwrap_err(),
+            ] {
+                assert!(error.0.contains(expected), "{error}");
+                assert!(!is_unconfirmed(&error.0), "{error}");
+            }
+        }
     }
 
     #[test]
