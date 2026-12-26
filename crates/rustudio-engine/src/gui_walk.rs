@@ -9234,6 +9234,42 @@ mod layout_tests {
         out.textures_delta.clear();
     }
 
+    /// A UIScale below 0 or not a number, over a UISizeConstraint with a
+    /// MaxSize: opening such a place closed rustudio.
+    #[test]
+    fn size_constraint_under_negative_uiscale() {
+        for scale in [-1.0f32, -0.05, f32::NAN] {
+            let mut doc = Document::new_place();
+            let root = doc.dom.root_ref();
+            let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+            let popup = doc.dom.insert(page, InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 60))));
+            doc.dom.insert(popup, InstanceBuilder::new("UIScale").with_property("Scale", scale));
+            let inner = doc.dom.insert(popup, InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 40))));
+            doc.dom.insert(inner, InstanceBuilder::new("UISizeConstraint")
+                .with_property("MinSize", Vector2::new(10.0, 10.0))
+                .with_property("MaxSize", Vector2::new(50.0, 50.0)));
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 120.0));
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
+                walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let inner = walk.boxes.iter().find(|(k, _)| *k == inner).unwrap().1;
+                // (80 × NaN stays NaN: that one only has to be drawn.)
+                if !scale.is_nan() {
+                    assert_eq!(inner.size, [0.0, 0.0], "Scale {scale}");
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
     #[test]
     fn scrolling_frame_insets_gutter_and_direction() {
         let mut doc = Document::new_place();
