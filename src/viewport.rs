@@ -4505,7 +4505,11 @@ impl Editor {
         self.game.finish_pixel_inspect();
         self.game.poll_pixel_inspect(&ctx);
         // A free drag hides the handles (Studio draws only the pivot then).
-        let handles = if self.part_drag.is_some() || plugin_owns_viewport || self.weld_place.is_some() {
+        let handles = if self.part_drag.is_some()
+            || plugin_owns_viewport
+            || self.weld_place.is_some()
+            || self.terrain_tool_owns_view()
+        {
             Vec::new()
         } else if pre_handles_state.is_some_and(|pre| {
             !self.game.is_playing()
@@ -9552,6 +9556,81 @@ pub(crate) mod gizmo_tests {
             "releasing a stationary WASD gizmo drag must not fall through and deselect the part"
         );
         assert!(ed.game.doc.undo().is_some(), "WASD gizmo drag must record an undo step");
+    }
+
+    /// #188: a drag that missed the region's handles moved the part behind it.
+    #[test]
+    fn a_region_tool_keeps_the_left_button_from_parts_until_a_ribbon_tool_is_picked() {
+        use crate::terrain_editor::{RegionBox, Tool as TerrainTool};
+        let orig_pos = Vec3::new(0.0, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 2.0), orig_pos);
+        let ed = &mut app.ed;
+        ed.tool = Tool::Move;
+        ed.game.snap_move = false;
+        let on_part = ed.game.cam.project(rect, orig_pos).expect("part on screen");
+        let on_arrow = ed
+            .handles(rect)
+            .iter()
+            .find(|(h, _)| h.tool == Tool::Move && h.axis == 0 && h.sign > 0.0)
+            .map(|(_, pts)| pts[1])
+            .expect("+X move handle");
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| ed.viewport_ui(ui));
+            });
+            out.textures_delta.clear();
+        };
+        let mut drag = |ed: &mut Editor, from: Pos2| {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let to = from + egui::vec2(60.0, 0.0);
+            frame(ed, vec![egui::Event::PointerMoved(from)]);
+            frame(ed, vec![button(from, true)]);
+            frame(ed, vec![egui::Event::PointerMoved(from + egui::vec2(30.0, 0.0))]);
+            frame(ed, vec![egui::Event::PointerMoved(to)]);
+            frame(ed, vec![button(to, false)]);
+            frame(ed, vec![]);
+        };
+        // (a box far from the part, so no handle of it is under the mouse)
+        let far = RegionBox { lo: [2000, 0, 2000], size: [1; 3] };
+        ed.terrain_ed.selection = Some(far);
+        ed.terrain_ed.sea = far;
+        for tool in [TerrainTool::Transform, TerrainTool::SeaLevel] {
+            for from in [on_part, on_arrow] {
+                ed.select(vec![r]);
+                ed.terrain_ed.tool = Some(tool);
+                drag(ed, from);
+                assert_eq!(part_size_pos(ed, r).1, orig_pos, "{tool:?} from {from:?}");
+                assert_eq!(ed.terrain_ed.tool, Some(tool));
+            }
+        }
+        // The ribbon tool already on, clicked: it stays, the terrain tool ends.
+        ed.tool = Tool::None;
+        drag(ed, Pos2::new(5.0, 5.0));
+        assert_eq!((ed.terrain_ed.tool, ed.tool), (None, Tool::Move));
+        ed.select(vec![r]);
+        drag(ed, on_arrow);
+        assert!(part_size_pos(ed, r).1.x > orig_pos.x, "Move works again");
+        // Another ribbon tool.
+        ed.terrain_ed.tool = Some(TerrainTool::Transform);
+        drag(ed, Pos2::new(5.0, 5.0));
+        ed.tool = Tool::Rotate;
+        drag(ed, Pos2::new(5.0, 5.0));
+        assert_eq!((ed.terrain_ed.tool, ed.tool), (None, Tool::Rotate));
     }
 
     #[test]

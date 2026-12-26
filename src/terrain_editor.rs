@@ -296,6 +296,8 @@ pub struct TerrainEditor {
     /// Inclusive voxel bounds dirtied mid-stroke so Team Create streams `0x8d`
     /// chunks continuously at 20 Hz while dragging (matching Roblox Studio).
     pub live_dirty_box: Option<([i32; 3], [i32; 3])>,
+    /// The ribbon tool while a terrain tool is picked (picking another ends it).
+    ribbon_tool: Option<crate::app::Tool>,
     /// True while persisted settings were updated in memory (e.g. mid-slider drag
     /// or `B`-resize) and still need to be flushed to disk on release.
     settings_dirty: bool,
@@ -483,6 +485,7 @@ impl Default for TerrainEditor {
             gen_job: None,
             gen_progress: None,
             live_dirty_box: None,
+            ribbon_tool: None,
             settings_dirty: false,
             panel_seen: false,
         }
@@ -708,6 +711,36 @@ impl Editor {
         }
         // Valid SmoothGrid header is 2 bytes (version, chunk_exp); chunks follow.
         bytes.len() > 2
+    }
+
+    /// A picked terrain tool has the 3D view's left button to itself: no part
+    /// is picked, dragged or boxed, and the selected parts show no handles, as
+    /// while a plugin holds the mouse (`Plugin:Activate(true)`). The phone's UI
+    /// keeps the finger for the camera.
+    pub(crate) fn terrain_tool_owns_view(&self) -> bool {
+        self.terrain_ed.tool.is_some()
+            && self.terrain_editing_allowed()
+            && self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
+            && !cfg!(any(target_os = "android", target_os = "ios"))
+            && !rustudio_core::rustudio_settings::mobile_ui()
+    }
+
+    /// Picking a ribbon tool (Select, Move, …) ends the terrain tool, as it
+    /// deactivates a plugin. Clicking the ribbon tool that was already on
+    /// switches it off: here it goes back to that tool instead.
+    fn end_tool_for_ribbon_tool(&mut self) {
+        let now = self.tool;
+        let before = self.terrain_ed.ribbon_tool.replace(now);
+        if !self.terrain_tool_owns_view() {
+            self.terrain_ed.ribbon_tool = None;
+        } else if let Some(before) = before.filter(|b| *b != now) {
+            self.terrain_ed.clear_active_tool();
+            self.terrain_ed.ribbon_tool = None;
+            // (an activated plugin switches the ribbon tool off too, and keeps it off)
+            if now == crate::app::Tool::None && self.plugins.active_plugin().is_none() {
+                self.tool = before;
+            }
+        }
     }
 
     /// The Terrain Editor panel.
@@ -1002,6 +1035,7 @@ impl Editor {
             self.terrain_ed.hover = None;
             return false;
         }
+        self.end_tool_for_ribbon_tool();
         let allowed = self.terrain_editing_allowed();
         let tool = match self.terrain_ed.tool {
             Some(t) if allowed => t,
@@ -2305,7 +2339,8 @@ impl Editor {
             }
         }
         let Some(mut drag) = self.terrain_ed.region_drag.take() else {
-            return pointer.is_some_and(|p| rect.contains(p)) && hovered.is_some();
+            let owns = self.terrain_tool_owns_view() && !ctx.input(|i| i.any_touches());
+            return pointer.is_some_and(|p| rect.contains(p)) && (hovered.is_some() || owns);
         };
         // Held: the box follows the mouse in whole voxels.
         let mut turn_k = 0;
