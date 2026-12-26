@@ -6586,6 +6586,13 @@ impl Gui {
                 _ => h.button || h.textbox,
             }
         };
+        // GuiService.GuiNavigationEnabled off: no default navigation of the
+        // game's GUI (Roblox's docs). What a script selected can still be
+        // activated or left (estimate); the core menu is not the game's.
+        let game_nav = boolp(doc, gs, "GuiNavigationEnabled", true);
+        // AutoSelectGuiEnabled off: Select and `\` start no navigation, a
+        // script sets SelectedObject for that (Roblox's docs).
+        let auto_select = game_nav && boolp(doc, gs, "AutoSelectGuiEnabled", true);
         if toggle_nav {
             let mut sh = super::share();
             if !sh.ui_nav_toggle_disabled {
@@ -6604,8 +6611,15 @@ impl Gui {
                     sh.selection_visible = false;
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
-                } else {
-                    let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
+                } else if auto_select {
+                    // The lowest SelectionOrder starts (Roblox's docs), the
+                    // first drawn of equal ones.
+                    let order = |h: &&Hit| match doc.prop(h.r, "SelectionOrder") {
+                        Some(Variant::Int32(n)) => i64::from(n),
+                        Some(Variant::Int64(n)) => n,
+                        _ => 0,
+                    };
+                    let found = self.hit_iter().filter(|h| is_selectable(h)).min_by_key(order).map(|h| h.r);
                     if let Some(hr) = found {
                         sh.selection_visible = true;
                         drop(sh);
@@ -6654,6 +6668,9 @@ impl Gui {
             }
         }
         let Some((dx, dy, prop)) = dir else { return };
+        if !is_core && !game_nav {
+            return;
+        }
         super::share().selection_visible = true;
         let emit_select = |events: &mut Vec<GuiEvent>, target: Ref| {
             if is_core {
@@ -10804,6 +10821,136 @@ mod image_waiter_tests {
             core: false,
             surface: false,
         }
+    }
+
+    /// What one navigation step selects in a game with two buttons, `a` above
+    /// `b`: `Some(name)`, or None when it changes nothing. `selected`: `a` is
+    /// the SelectedObject. `off`: this GuiService property is false.
+    fn navigated(off: Option<&str>, selected: bool, dir: bool, toggle: bool) -> Option<&'static str> {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let a = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("a"));
+        let b = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("b"));
+        doc.set_prop_live(a, rbx_dom_weak::ustr("NextSelectionDown"), Variant::Ref(b));
+        if selected {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr("SelectedObject"), Variant::Ref(a));
+        }
+        if let Some(name) = off {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr(name), Variant::Bool(false));
+        }
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let mut gui = Gui::default();
+        gui.hits.push(make_button_hit(a, Pos2::new(0.0, 0.0), Pos2::new(50.0, 20.0)));
+        gui.hits.push(make_button_hit(b, Pos2::new(0.0, 30.0), Pos2::new(50.0, 50.0)));
+        gui.navigate_gamepad(&doc, dir.then_some((0.0, 1.0, "NextSelectionDown")), false, false, toggle);
+        gui.events.iter().find_map(|e| match e {
+            GuiEvent::Select(Some(r)) => Some(if *r == a { "a" } else { "b" }),
+            GuiEvent::Select(None) => Some("nothing"),
+            _ => None,
+        })
+    }
+
+    /// GuiService.GuiNavigationEnabled off: neither the D-pad nor the Select
+    /// button moves the selection into or through the game's GUI.
+    #[test]
+    fn gui_navigation_enabled_stops_the_default_navigation() {
+        let off = Some("GuiNavigationEnabled");
+        assert_eq!(navigated(None, true, true, false), Some("b"), "the D-pad moves on");
+        assert_eq!(navigated(None, false, false, true), Some("a"), "Select starts it");
+        assert_eq!(navigated(off, true, true, false), None);
+        assert_eq!(navigated(off, false, false, true), None);
+        // What a script selected can still be left.
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "GuiNavigationEnabled"), Some(Variant::Bool(true)));
+    }
+
+    /// The Select button starts at the lowest SelectionOrder, and at the
+    /// first object of equal ones.
+    #[test]
+    fn selection_order_decides_where_navigation_starts() {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let [a, b, c] = ["a", "b", "c"].map(|n| doc.insert(pg, InstanceBuilder::new("TextButton").with_name(n)));
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let start = |doc: &Document| {
+            let mut gui = Gui::default();
+            for (i, r) in [a, b, c].into_iter().enumerate() {
+                let y = i as f32 * 30.0;
+                gui.hits.push(make_button_hit(r, Pos2::new(0.0, y), Pos2::new(50.0, y + 20.0)));
+            }
+            gui.navigate_gamepad(doc, None, false, false, true);
+            gui.events.iter().find_map(|e| match e {
+                GuiEvent::Select(r) => *r,
+                _ => None,
+            })
+        };
+        assert_eq!(start(&doc), Some(a), "all 0: the first");
+        for r in [b, c] {
+            doc.set_prop_live(r, rbx_dom_weak::ustr("SelectionOrder"), Variant::Int32(-1));
+        }
+        assert_eq!(start(&doc), Some(b), "the lowest, the first of two");
+    }
+
+    /// GuiService:Select picks the lowest SelectionOrder below its argument,
+    /// and the top-left object of equal ones.
+    #[test]
+    fn gui_service_select_follows_selection_order() {
+        use crate::runtime::{RunMode, Runtime, World};
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let me = d.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let pg = d.insert(me, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let screen = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Screen"));
+        for (n, y) in [("Low", 60), ("Top", 0), ("Middle", 30)] {
+            let at = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+            let button = InstanceBuilder::new("TextButton").with_name(n);
+            d.insert(screen, button.with_property("Position", at(0, y)).with_property("Size", at(50, 20)));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = crate::runtime::Side::Client; // (a server's GUIs have no size)
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let picked = |code: &str| -> String {
+            let select = r#"
+                local gui, screen = game:GetService("GuiService"), game:GetService("Players").Me.PlayerGui.Screen
+                gui.SelectedObject = nil
+                gui:Select(screen)
+                return gui.SelectedObject.Name
+            "#;
+            rt.lua.load(format!("do local screen = game:GetService('Players').Me.PlayerGui.Screen {code} end {select}")).eval().unwrap()
+        };
+        assert_eq!(picked(""), "Top");
+        assert_eq!(picked("screen.Low.SelectionOrder = -1"), "Low");
+        assert_eq!(picked("screen.Middle.SelectionOrder = -1"), "Middle", "the upper of two equal ones");
+    }
+
+    /// GuiService.AutoSelectGuiEnabled off: the Select button selects nothing
+    /// by itself, but navigation goes on from what a script selected.
+    #[test]
+    fn auto_select_gui_enabled_stops_only_the_first_selection() {
+        let off = Some("AutoSelectGuiEnabled");
+        assert_eq!(navigated(off, false, false, true), None);
+        assert_eq!(navigated(off, true, true, false), Some("b"));
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "AutoSelectGuiEnabled"), Some(Variant::Bool(true)));
     }
 
     /// A button on a SurfaceGui takes a click but not mouse movement; one on a
