@@ -3619,9 +3619,9 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
                 let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
                 ib = ib
                     .with_property("F0", v3(-hu, -hv))
-                    .with_property("F1", v3(hu, -hv))
+                    .with_property("F1", v3(-hu, hv))
                     .with_property("F2", v3(hu, hv))
-                    .with_property("F3", v3(-hu, hv));
+                    .with_property("F3", v3(hu, -hv));
             }
             d.dom.insert(p0, ib);
         }

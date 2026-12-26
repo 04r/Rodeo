@@ -217,7 +217,9 @@ fn remaining_budget(dir: &Path) -> io::Result<u64> {
     std::fs::create_dir_all(dir)?;
     let mut left = CACHE_BUDGET;
     for entry in std::fs::read_dir(dir)? {
-        left = left.saturating_sub(disk_charge(entry?.metadata()?.len()));
+        let Ok(entry) = entry else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        left = left.saturating_sub(disk_charge(meta.len()));
         if left == 0 {
             break;
         }
