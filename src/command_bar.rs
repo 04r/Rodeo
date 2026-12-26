@@ -1001,8 +1001,8 @@ impl NativePlugin for CommandBarPlugin {
                     self.completion.dismiss();
                 } else if manual || (changed && (ac_cfg.on_type || self.completion.open)) {
                     match caret {
-                        Some((at, _)) => self.completion.refresh(
-                            &self.input, at, Some(&host_ctx.doc.dom), None, &[], &ac_cfg, manual,
+                        Some((at, _)) => self.completion.refresh_local(
+                            &self.input, at, Some(host_ctx.doc), None, &[], &ac_cfg, manual,
                         ),
                         None => self.completion.dismiss(),
                     }
