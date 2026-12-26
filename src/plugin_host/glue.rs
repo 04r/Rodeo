@@ -422,6 +422,9 @@ impl Editor {
         for (pid, r) in all_reqs {
             self.apply_native_plugin_requests(Some(&pid), r);
         }
+        for msg in assist_logs {
+            self.warn(msg);
+        }
     }
 
     /// Notifies all loaded native plugins that a new place / document opened.

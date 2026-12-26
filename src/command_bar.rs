@@ -195,6 +195,8 @@ pub struct CommandBarPlugin {
     initialized: bool,
     /// Path to `command_bar.json` when persistence is active.
     state_path: Option<PathBuf>,
+    /// Cached `(font_name, size_bits, font_pack_rev, FontId)` for `CommandBarFont`.
+    cached_font: Option<(String, u32, u64, FontId)>,
     /// Autocomplete dropdown state.
     completion: autocomplete::State,
     /// Inline AI suggestion (Code Assist) state.
@@ -222,6 +224,7 @@ impl Default for CommandBarPlugin {
             history_filter: String::new(),
             initialized: false,
             state_path: None,
+            cached_font: None,
             completion: Default::default(),
             assist: Default::default(),
             assist_worker: Default::default(),
@@ -233,6 +236,39 @@ impl Default for CommandBarPlugin {
 }
 
 impl CommandBarPlugin {
+    fn command_font(&mut self, ctx: &egui::Context) -> FontId {
+        let size = settings::font_px("Studio", "CommandBarFont");
+        let Some(settings::Val::Font(name, _)) = settings::get("Studio", "CommandBarFont") else {
+            return FontId::monospace(size);
+        };
+        let size_bits = size.to_bits();
+        let font_rev = rustudio_engine::ti::font_pack_rev();
+        if let Some((ref cached_name, cached_size, cached_rev, ref cached_id)) = self.cached_font {
+            if cached_name == &name && cached_size == size_bits && cached_rev == font_rev {
+                return cached_id.clone();
+            }
+        }
+        let family = if name.eq_ignore_ascii_case("fira mono")
+            || name.eq_ignore_ascii_case("monospace")
+        {
+            egui::FontFamily::Monospace
+        } else if name.eq_ignore_ascii_case("builder sans")
+            || name.eq_ignore_ascii_case("proportional")
+        {
+            egui::FontFamily::Proportional
+        } else {
+            ctx.fonts(|fonts| {
+                fonts.families().into_iter().find(|family| {
+                    matches!(family, egui::FontFamily::Name(n) if n.eq_ignore_ascii_case(&name))
+                })
+            })
+            .unwrap_or(egui::FontFamily::Monospace)
+        };
+        let font_id = FontId::new(size, family);
+        self.cached_font = Some((name, size_bits, font_rev, font_id.clone()));
+        font_id
+    }
+
     pub fn set_account(&mut self, id: Option<u64>, client: Option<rustudio_core::assets::SharedClient>) {
         self.account_id = id;
         self.account_client = client;
@@ -860,15 +896,7 @@ impl NativePlugin for CommandBarPlugin {
                         before = self.input.clone();
                     }
 
-                    let ctrl_enter = ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::COMMAND, Key::Enter)
-                            || i.consume_key(egui::Modifiers::CTRL, Key::Enter)
-                    });
-                    let plain_enter = !is_multiline
-                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-                    if ctrl_enter || plain_enter {
-                        run_clicked = true;
-                    }
+                    run_clicked |= ctx.input_mut(|i| consume_run_key(&mut i.events, enter_exec));
                     let up = ctx.input_mut(|i| {
                         i.consume_key(egui::Modifiers::CTRL, Key::ArrowUp)
                             || i.consume_key(egui::Modifiers::COMMAND, Key::ArrowUp)
@@ -968,7 +996,6 @@ impl NativePlugin for CommandBarPlugin {
 
                 // Autocomplete dropdown and inline AI suggestion.
                 let changed = history_step == 0 && before != self.input;
-                let font = FontId::monospace(13.0);
                 let manual = ac_action == autocomplete::KeyAction::ManualTrigger;
                 if ac_action == autocomplete::KeyAction::Accepted {
                     self.completion.dismiss();
