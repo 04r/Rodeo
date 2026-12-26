@@ -1308,7 +1308,9 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 }
             },
             Type::Color3uint8 => match canonical_type {
-                VariantType::Color3 => {
+                // (rustudio: Color3uint8 is the type of a property that the
+                // reflection database doesn't know.)
+                VariantType::Color3 | VariantType::Color3uint8 => {
                     let len = instances.len();
                     let mut r = vec![0; len];
                     let mut g = vec![0; len];

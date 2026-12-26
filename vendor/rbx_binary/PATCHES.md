@@ -11,6 +11,8 @@ Changes, all in `src/deserializer/state.rs` (plus removing unused `benches/`):
   samples each `PROP` chunk on the fly, pulls the dominant property value per
   class into a shared `rbx_dom_weak::PropTemplate`, and writes only per-instance
   overrides before attaching the template in `finish()`.
+- Reads a `Color3uint8` column of a property the reflection database doesn't
+  know, instead of refusing the file.
 - Tracks `written_keys` / `templated_keys` so property migrations and duplicate
   chunks preserve last-writer-wins semantics.
 - Respects `RUSTUDIO_NO_SHARE_PROPS` to disable streaming template sharing for
