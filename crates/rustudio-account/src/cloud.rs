@@ -1302,6 +1302,37 @@ fn upload_retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(ms)
 }
 
+const MAX_RETRIES: usize = 4;
+
+/// Asks how an upload is going. The upload is Roblox's by now, so a dropped
+/// connection, a server error or an unreadable answer is asked again instead
+/// of being reported as a failed upload.
+fn poll_operation(
+    session: &Session,
+    url: &str,
+    check_reply: impl Fn(u16, String) -> Result<String>,
+    error: impl Fn(String) -> Error,
+) -> Result<String> {
+    let mut attempt = 0;
+    loop {
+        let reply = session.get_with_timeout(url, Some(Duration::from_secs(20)));
+        let passing = match &reply {
+            Ok((200..=299, body)) => json(body).is_none(),
+            Ok((status, _)) => *status == 500 || is_transient_upload_status(*status),
+            Err(_) => true,
+        };
+        if passing && attempt < MAX_RETRIES {
+            std::thread::sleep(upload_retry_delay(attempt));
+            attempt += 1;
+            continue;
+        }
+        return match reply {
+            Ok((status, body)) => check_reply(status, body),
+            Err(e) => Err(error(e.0)),
+        };
+    }
+}
+
 fn upload_asset_inner(
     session: &Session,
     apis: &str,
@@ -1381,7 +1412,6 @@ fn upload_asset_inner_with_params(
         let detail = error_message(&body).unwrap_or(body);
         Err(error(format!("HTTP {status}: {}", detail.trim())))
     };
-    const MAX_RETRIES: usize = 4;
     let initial = if req.bytes.len() > multipart_threshold {
         asset_upload::multipart_upload_chunks_with_params(
             session,
@@ -1422,23 +1452,7 @@ fn upload_asset_inner_with_params(
     let operation = asset_upload::wait_for_operation(
         &initial,
         &format!("{apis}{OPERATIONS_PATH}"),
-        |poll_url| {
-            let mut attempt = 0;
-            loop {
-                match session.get_with_timeout(poll_url, Some(Duration::from_secs(20))) {
-                    Ok((status, _)) if is_transient_upload_status(status) && attempt < MAX_RETRIES => {
-                        std::thread::sleep(upload_retry_delay(attempt));
-                        attempt += 1;
-                    }
-                    Ok((status, body)) => return check_reply(status, body),
-                    Err(_) if attempt < MAX_RETRIES => {
-                        std::thread::sleep(upload_retry_delay(attempt));
-                        attempt += 1;
-                    }
-                    Err(e) => return Err(error(e.0)),
-                }
-            }
-        },
+        |poll_url| poll_operation(session, poll_url, check_reply, error),
         error,
     )?;
     let parse_u64 = |ptr: &str| {
@@ -1527,12 +1541,7 @@ pub(crate) fn upload_place(
     let operation = asset_upload::wait_for_operation(
         &initial,
         &format!("{apis}{OPERATIONS_PATH}"),
-        |url| {
-            let (status, body) = session
-                .get_with_timeout(url, Some(Duration::from_secs(20)))
-                .map_err(|e| error(e.0))?;
-            check_reply(status, body)
-        },
+        |url| poll_operation(session, url, check_reply, error),
         error,
     )?;
     let version = operation
@@ -2322,6 +2331,34 @@ mod tests {
         assert!(error.0.contains("Permission denied"), "{error}");
         assert!(error.0.contains(r#""code":7"#), "{error}");
         assert_eq!(s.requests().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), [UPLOAD, POLL, POLL]);
+    }
+
+    #[test]
+    fn a_bad_answer_while_waiting_does_not_fail_a_publish_that_went_through() {
+        for trouble in 0..5 {
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let server = MockServer::start(Arc::new(move |r| {
+                if r.method == "PATCH" {
+                    return MockReply::json(202, r#"{"path":"operations/place-upload"}"#);
+                }
+                if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                    return completed(72, true);
+                }
+                match trouble {
+                    0 => MockReply::json(429, "{}"),
+                    1 => MockReply::json(500, "{}"),
+                    2 => MockReply::json(503, "<html>busy</html>"),
+                    3 => MockReply::json(200, r#"{"done":tr"#),
+                    // The connection drops without an answer.
+                    _ => std::panic::resume_unwind(Box::new(())),
+                }
+            }))
+            .unwrap();
+            let version = api(&server, None)
+                .upload_place(28220420, 95206881, b"place", false, VersionType::Published)
+                .unwrap_or_else(|e| panic!("case {trouble}: {e}"));
+            assert_eq!(version, 72);
+        }
     }
 
     #[test]
