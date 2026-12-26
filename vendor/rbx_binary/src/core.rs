@@ -99,11 +99,7 @@ pub trait RbxReadExt: Read {
     /// which makes it more strict than Roblox but more likely to be correct.
     fn read_binary_string(&mut self) -> io::Result<Vec<u8>> {
         let length = self.read_le_u32()?;
-
-        let mut value = Vec::with_capacity((length as usize).min(READ_AHEAD));
-        self.take(length as u64).read_to_end(&mut value)?;
-
-        Ok(value)
+        self.read_bytes(length as usize)
     }
 
     /// Read a UTF-8 encoded string encoded how Roblox model files encode

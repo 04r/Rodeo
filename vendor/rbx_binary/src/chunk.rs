@@ -33,11 +33,12 @@ impl Chunk {
 
             if compressed_data.starts_with(ZSTD_MAGIC_NUMBER) {
                 log::trace!("ZSTD compression");
-                let mut data = Vec::new();
-                data.try_reserve_exact(header.len as usize)
-                    .map_err(io::Error::other)?;
-                zstd::bulk::Decompressor::new()?
-                    .decompress_to_buffer(&compressed_data, &mut data)?;
+                let mut decoder = zstd::stream::read::Decoder::new(&compressed_data[..])?;
+                let data = decoder.read_bytes(header.len as usize)?;
+                let mut extra = [0u8; 1];
+                if decoder.read(&mut extra)? != 0 {
+                    return Err(malformed("a chunk's length is wrong"));
+                }
                 data
             } else {
                 log::trace!("LZ4 compression");
