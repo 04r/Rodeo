@@ -1582,20 +1582,39 @@ pub fn xml_to_writer<W: std::io::Write>(
     rbx_xml::to_writer(out, dom, refs, options).map_err(|e| e.to_string())
 }
 
+/// [`serialize_db`] with the services of a place it doesn't know, or None when
+/// it has them all. A binary file marks the classes that are services, and
+/// Studio can only make those by that mark; rbx_binary takes it from the
+/// database. The DataModel of a place holds nothing but services, so a class
+/// there is one unless the API dump says it can be created.
+fn db_with_new_services(dom: &WeakDom, refs: &[Ref]) -> Option<rbx_reflection::ReflectionDatabase<'static>> {
+    let classes = || refs.iter().filter_map(|r| dom.get_by_ref(*r)).map(|i| i.class);
+    if !classes().any(|c| c == "Workspace") {
+        return None;
+    }
+    let mut db = None;
+    for class in classes().filter(|c| !serialize_db().classes.contains_key(c.as_str()) && !is_creatable_class(c)) {
+        let mut service = rbx_reflection::ClassDescriptor::new(class.as_str());
+        service.tags.insert(rbx_reflection::ClassTag::Service);
+        db.get_or_insert_with(|| serialize_db().clone()).classes.insert(service.name, service);
+    }
+    db
+}
+
 fn binary_to_writer_with_compression<W: std::io::Write>(
     writer: W,
     dom: &WeakDom,
     refs: &[Ref],
     compression: rbx_binary::CompressionType,
 ) -> Result<(), rbx_binary::EncodeError> {
+    let with_services = db_with_new_services(dom, refs);
+    let serializer = rbx_binary::Serializer::new()
+        .reflection_database(with_services.as_ref().unwrap_or_else(|| serialize_db()))
+        .compression_type(compression);
     if let Some((clean, roots)) = serialization_snapshot(dom, refs, false) {
-        return binary_serializer()
-            .compression_type(compression)
-            .serialize(writer, &clean, &roots);
+        return serializer.serialize(writer, &clean, &roots);
     }
-    binary_serializer()
-        .compression_type(compression)
-        .serialize(writer, dom, refs)
+    serializer.serialize(writer, dom, refs)
 }
 
 /// Where a DataModel keeps what its file says about itself: the META chunk of
