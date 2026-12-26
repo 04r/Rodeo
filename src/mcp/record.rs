@@ -15,7 +15,6 @@ use std::sync::{
 
 use image::{imageops, Rgba, RgbaImage};
 use rustudio_core::time::{Duration, Instant};
-use rustudio_player::play::ClientWindowState;
 use serde_json::{json, Value as J};
 
 use super::exec::{base64, num, path_arg};
@@ -491,17 +490,8 @@ impl Editor {
         Ok(Step::Wait(Op::Record(Box::new(rec)), Duration::from_secs_f64(plan.seconds + 50.0)))
     }
 
-    /// The client in front in Play when each has a view of its own (a tab or
-    /// a window): the focused one, or the one shown in place of the server
-    /// while the window itself has no focus.
-    fn mcp_record_client(&self) -> Option<&ClientWindowState> {
-        let play = self.game.play.as_ref().filter(|p| p.multi_window)?;
-        let shown = || self.ui.play_client_main_drawn.first().copied().filter(|_| !self.ui.play_server_drawn);
-        play.client_windows.get(self.game.focused_play_client().or_else(shown)?)
-    }
-
     fn mcp_record_mode(&self) -> J {
-        let client = self.mcp_record_client();
+        let client = self.mcp_front_client();
         let view = if client.is_some() { "client" } else { self.mcp_view().unwrap_or("edit") };
         let mut mode = json!({ "mode": self.mcp_mode(), "view": view });
         if let Some(c) = client.filter(|_| self.game.play.as_ref().is_some_and(|p| p.client_count > 1)) {
@@ -513,7 +503,7 @@ impl Editor {
     /// The picture on the view in front, None when it isn't drawn.
     /// (`frame_no` alone won't do: a hidden window's ticks count in it.)
     fn mcp_record_stamp(&self) -> Option<Stamp> {
-        match self.mcp_record_client() {
+        match self.mcp_front_client() {
             Some(c) => Some((Some(c.client_id), c.painted_frames as u64, c.last_paint_size)),
             None => self.hud.viewport_drawn.then_some((None, self.game.frame_no, [0; 2])),
         }
@@ -521,17 +511,9 @@ impl Editor {
 
     /// Asks for a copy of the view in front, as last drawn.
     fn mcp_record_readback(&mut self) -> Option<Readback> {
-        let slot = self.mcp_record_client().map(|c| c.client_id);
         // (the frame's commands are submitted before the copy)
         rustudio_render::render_thread::wait();
-        let (r, rs) = self.game.renderer.as_mut().zip(self.game.render_state.as_ref())?;
-        let Some(slot) = slot else { return r.read_frame_async(rs) };
-        // A client's picture is in its own slot, `target` being the server's.
-        r.extra_viewport_size(slot)?;
-        r.begin_extra_viewport(&rs.device, slot);
-        let readback = r.read_frame_async(rs);
-        r.end_extra_viewport(slot);
-        readback
+        self.mcp_read_view(|r, rs| r.read_frame_async(rs))
     }
 
     pub(super) fn mcp_poll_record(&mut self, ctx: &egui::Context, rec: &mut Recording) -> Option<ToolResult> {

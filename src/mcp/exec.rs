@@ -2335,14 +2335,14 @@ impl Editor {
     /// The client in front in Play when each has a view of its own (a tab or
     /// a window): the focused one, or the one shown in place of the server
     /// while the window itself has no focus.
-    fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
+    pub(super) fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
         let play = self.game.play.as_ref().filter(|p| p.multi_window)?;
         let shown = || self.ui.play_client_main_drawn.first().copied().filter(|_| !self.ui.play_server_drawn);
         play.client_windows.get(self.game.focused_play_client().or_else(shown)?)
     }
 
     /// Whether the client in front still waits for meshes of its own.
-    fn mcp_client_loading(&self) -> bool {
+    pub(super) fn mcp_client_loading(&self) -> bool {
         self.mcp_front_client().is_some_and(|c| !c.draw_cache.waiting.is_empty() || c.draw_cache.has_deferred())
     }
 
@@ -2445,6 +2445,7 @@ impl Editor {
             && !self.place_loading()
             && self.game.draw_cache.waiting.is_empty()
             && !self.game.draw_cache.has_deferred()
+            && !self.mcp_client_loading()
             && rustudio_core::assets::content_queue_size() == 0
             && !self.game.assets.busy()
             && !self.game.textures.decoding()
