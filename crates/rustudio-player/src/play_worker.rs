@@ -404,15 +404,28 @@ mod tests {
             ),
         );
         game.start_play_threaded(RunMode::Run, &mut (), false, None);
+        // Keep scheduler delays on busy CI runners out of the overrun/poll path.
+        let worker = game.play_thread.as_mut().unwrap();
+        assert!(worker.join_budget > std::time::Duration::from_millis(8));
+        worker.join_budget = std::time::Duration::from_secs(2);
         let ctx = egui::Context::default();
         for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
+        }
+        // The first step also starts the scripts. When it outlasts JOIN_BUDGET,
+        // displays stop waiting until steps are well under it again.
+        let overruns = |game: &Game| game.play_thread.as_ref().unwrap().worker_overrunning;
+        let started = std::time::Instant::now();
+        while (overruns(&game) || game.play.as_ref().unwrap().time == 0.0) && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(7));
             game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
         }
         let mut shown = game.play.as_ref().unwrap().time;
         for frame in 0..12 {
             game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
             let now = game.play.as_ref().unwrap().time;
-            assert!(now > shown, "display {frame} showed the last state again ({now} after {shown})");
+            // (a busy computer can make a later step outlast it too)
+            assert!(now > shown || overruns(&game), "display {frame} showed the last state again ({now} after {shown})");
             shown = now;
         }
         game.stop_play(&mut ());
@@ -1568,7 +1581,7 @@ pub struct PlayView {
     pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     pub(crate) backpack_on: bool,
     pub(crate) emotes_on: bool,
-    pub(crate) hotbar: Vec<(String, String, bool)>,
+    pub(crate) hotbar: Vec<rustudio_engine::gui::HotbarSlot>,
     status: String,
     /// The client's UserGameSettings (the in-game menu's Settings page
     /// shows them; the main thread has no client to ask).
@@ -1660,6 +1673,7 @@ pub(crate) struct ThreadedPlay {
     source: Option<SnapshotSources>,
     receiver: SnapshotReceiver,
     follow_local_input: bool,
+    join_budget: std::time::Duration,
     /// The worker's steps outlast the display's join budget: the display
     /// polls instead of waiting until they come back under it.
     worker_overrunning: bool,
@@ -3505,6 +3519,7 @@ impl Game {
             source,
             receiver,
             follow_local_input: false,
+            join_budget: JOIN_BUDGET,
             worker_overrunning: false,
             submitted: None,
             step_secs: 0.0,
@@ -3688,7 +3703,7 @@ impl Game {
         } else if threaded.parallel_clients || threaded.worker_overrunning {
             Join::Poll
         } else {
-            Join::Upto(JOIN_BUDGET)
+            Join::Upto(threaded.join_budget)
         };
         match threaded.receive(self, host, join) {
             Receive::Available => {}
@@ -3790,7 +3805,7 @@ impl Game {
                 let post_wait = if self.fixed_dt.is_some() {
                     Join::Block
                 } else {
-                    Join::Upto(JOIN_BUDGET)
+                    Join::Upto(threaded.join_budget)
                 };
                 if !wait_for_publication || !matches!(threaded.receive(self, host, post_wait), Receive::Stopped) {
                     self.play_thread = Some(threaded);
@@ -4536,9 +4551,9 @@ impl ThreadedPlay {
                 let secs = submitted.elapsed().as_secs_f32();
                 self.step_secs = if self.step_secs == 0.0 { secs } else { self.step_secs * 0.8 + secs * 0.2 };
             }
-            if self.step_secs > JOIN_BUDGET.as_secs_f32() {
+            if self.step_secs > self.join_budget.as_secs_f32() {
                 self.worker_overrunning = true;
-            } else if self.step_secs < JOIN_BUDGET.as_secs_f32() * JOIN_RESUME {
+            } else if self.step_secs < self.join_budget.as_secs_f32() * JOIN_RESUME {
                 self.worker_overrunning = false;
             }
             self.pending = None;

@@ -1723,7 +1723,7 @@ fn cframe_value(lua: &Lua, xf: Xform) -> mlua::Result<Value> {
 // ------------------------------------------------------------- world queries
 
 /// A Workspace part for queries: (ref, CFrame, size, CanCollide, CanQuery).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct QPart {
     r: Ref,
     xf: Xform,
@@ -1734,16 +1734,13 @@ struct QPart {
     box_offset: Vec3,
     collide: bool,
     query: bool,
-    touch: bool,
-    anchored: bool,
     /// A MeshPart whose CollisionFidelity isn't Box: rays test its mesh.
     mesh: bool,
     /// query_shapes::BOX / BALL / CYLINDER / WEDGE / CORNER_WEDGE: rays,
     /// sweeps and GetPartsInPart test the true shape.
     shape: u8,
-    /// Studio's stored collision pieces (physics_mesh registry id, 0 none):
-    /// rays and sweeps test these instead of the mesh or the box.
-    cvx: u32,
+    /// Rays and sweeps test stored collision pieces instead of the mesh or the box.
+    cvx: Option<std::sync::Arc<rustudio_physics::physics_mesh::Pieces>>,
     /// InitialSize, the space the pieces are stored in.
     initial: Vec3,
 }
@@ -1759,10 +1756,7 @@ impl QPart {
     }
 }
 
-fn cvx_box_offset(cvx: u32, initial: Vec3, size: Vec3) -> Vec3 {
-    let Some(pieces) = rustudio_physics::physics_mesh::pieces(cvx) else {
-        return Vec3::ZERO;
-    };
+fn cvx_box_offset(pieces: &rustudio_physics::physics_mesh::Pieces, initial: Vec3, size: Vec3) -> Vec3 {
     let Some((lo, hi)) = pieces.bounds() else {
         return Vec3::ZERO;
     };
@@ -2019,7 +2013,8 @@ struct QueryCache {
     parts: std::rc::Rc<Vec<QPart>>,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
-    grid: QueryGrid,
+    // Only pathfinding needs a per-part grid. Rays and overlaps use SpatialGrid.
+    grid: Option<QueryGrid>,
     /// Workspace.Terrain's decoded voxels and bounds. Keep the source bytes
     /// across journal invalidations so unrelated changes do not discard meshes.
     terrain: Option<TerrainQuery>,
@@ -2065,8 +2060,6 @@ struct QueryCache {
     queued_at: Vec<(u32, u32)>,
     /// The current sync (`queued_at`).
     stamp: u32,
-    /// Reusable scratch buffer for grid cell lookups in rays & overlaps.
-    scratch_refs: Vec<(Ref, u32)>,
     /// Per-query dedup stamp (parallel to `parts`) for overlap queries.
     seen_at: Vec<u32>,
     seen_stamp: u32,
@@ -2130,21 +2123,10 @@ impl QueryCache {
         self.part_refs.insert(r, p);
         p
     }
-
-    /// The listed part `r`, found at `hint` in `parts` when it is still
-    /// there (the grid's cells keep each part's index), else by `index`.
-    fn part(&self, r: Ref, hint: u32) -> Option<&QPart> {
-        match self.parts.get(hint as usize) {
-            Some(p) if p.r == r => Some(p),
-            _ => self.index.get(&r).and_then(|i| self.parts.get(*i)),
-        }
-    }
 }
 
-/// Exact Roblox 8-level hierarchical spatial hash grid for WorldRoot queries
-/// (adapted from `roblox-engine-emulator` `src/world/grid.rs`): levels 0..7
-/// with cell side `8 * 2^L`, `0.3` stud filing margin, `prod(G + 16) <= 51200 * 8^L`,
-/// separate unanchored/anchored lists per cell, and Morton-order DFS walks.
+/// Pathfinding uses the same filing bounds as WorldRoot queries, but
+/// deduplicates and sorts by part index, not by cell or anchoring order.
 const QGRID_LEVELS: usize = 8;
 const QGRID_TOP_FLOOR: u8 = 5;
 const QGRID_FAR: i64 = 1 << 23;
@@ -2157,8 +2139,6 @@ struct QFiling {
     level: u8,
     lo: [i32; 3],
     hi: [i32; 3],
-    list: u8,
-    off: bool,
 }
 
 impl QFiling {
@@ -2180,8 +2160,7 @@ impl QFiling {
 
 #[derive(Default)]
 struct QGridNode {
-    /// `[0]` = unanchored, `[1]` = anchored
-    lists: [Vec<(Ref, u32)>; 2],
+    parts: Vec<Ref>,
     /// Bitmask of existing Morton children (0..8) at `level - 1`.
     children: u8,
 }
@@ -2189,7 +2168,7 @@ struct QGridNode {
 impl QGridNode {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.children == 0 && self.lists[0].is_empty() && self.lists[1].is_empty()
+        self.children == 0 && self.parts.is_empty()
     }
 }
 
@@ -2280,7 +2259,7 @@ impl QueryGrid {
         if Self::cells_in(clo, chi) > QGRID_MAX_CELLS {
             return None;
         }
-        Some(QFiling { level, lo: clo, hi: chi, list: u8::from(p.anchored), off: !p.collide && !p.touch })
+        Some(QFiling { level, lo: clo, hi: chi })
     }
 
     #[inline]
@@ -2348,28 +2327,27 @@ impl QueryGrid {
         }
     }
 
-    fn append_cell(&mut self, level: u8, key: [i32; 3], list: u8, entry: (Ref, u32)) {
+    fn append_cell(&mut self, level: u8, key: [i32; 3], r: Ref) {
         use std::collections::hash_map::Entry;
         match self.levels[level as usize].entry(key) {
             Entry::Occupied(mut o) => {
-                o.get_mut().lists[list as usize].push(entry);
+                o.get_mut().parts.push(r);
             }
             Entry::Vacant(v) => {
                 let mut node = QGridNode::default();
-                node.lists[list as usize].push(entry);
+                node.parts.push(r);
                 v.insert(node);
                 self.link(level, key);
             }
         }
     }
 
-    fn take_cell(&mut self, level: u8, key: [i32; 3], list: u8, r: Ref) {
+    fn take_cell(&mut self, level: u8, key: [i32; 3], r: Ref) {
         use std::collections::hash_map::Entry;
         if let Entry::Occupied(mut o) = self.levels[level as usize].entry(key) {
             let node = o.get_mut();
-            let vec = &mut node.lists[list as usize];
-            if let Some(pos) = vec.iter().position(|e| e.0 == r) {
-                vec.swap_remove(pos);
+            if let Some(pos) = node.parts.iter().position(|&part| part == r) {
+                node.parts.swap_remove(pos);
             }
             if node.is_empty() {
                 o.remove();
@@ -2387,32 +2365,26 @@ impl QueryGrid {
         for x in f.lo[0]..=f.hi[0] {
             for y in f.lo[1]..=f.hi[1] {
                 for z in f.lo[2]..=f.hi[2] {
-                    self.take_cell(f.level, [x, y, z], f.list, r);
+                    self.take_cell(f.level, [x, y, z], r);
                 }
             }
         }
         self.counts[f.level as usize] = self.counts[f.level as usize].saturating_sub(1);
     }
 
-    fn remove_many(&mut self, rs: &rustc_hash::FxHashSet<Ref>) {
-        for &r in rs {
-            self.remove(r);
-        }
-    }
-
-    fn update(&mut self, p: &QPart, at: usize) {
+    fn update(&mut self, p: &QPart) {
         let new_f = Self::filing_of(p);
         if let (Some(&old_f), Some(nf)) = (self.of.get(&p.r), new_f) {
             if old_f == nf {
                 return;
             }
-            if old_f.level == nf.level && old_f.list == nf.list && old_f.off == nf.off && !old_f.is_empty() && !nf.is_empty() {
+            if old_f.level == nf.level && !old_f.is_empty() && !nf.is_empty() {
                 for x in old_f.lo[0]..=old_f.hi[0] {
                     for y in old_f.lo[1]..=old_f.hi[1] {
                         for z in old_f.lo[2]..=old_f.hi[2] {
                             let k = [x, y, z];
                             if !nf.holds(k) {
-                                self.take_cell(old_f.level, k, old_f.list, p.r);
+                                self.take_cell(old_f.level, k, p.r);
                             }
                         }
                     }
@@ -2422,7 +2394,7 @@ impl QueryGrid {
                         for z in nf.lo[2]..=nf.hi[2] {
                             let k = [x, y, z];
                             if !old_f.holds(k) {
-                                self.append_cell(nf.level, k, nf.list, (p.r, at as u32));
+                                self.append_cell(nf.level, k, p.r);
                             }
                         }
                     }
@@ -2432,14 +2404,10 @@ impl QueryGrid {
             }
         }
         self.remove(p.r);
-        self.insert(p, at);
+        self.insert(p);
     }
 
-    fn moved(&mut self, _old: &QPart, p: &QPart, at: usize) {
-        self.update(p, at);
-    }
-
-    fn insert(&mut self, p: &QPart, at: usize) {
+    fn insert(&mut self, p: &QPart) {
         let Some(f) = Self::filing_of(p) else {
             self.big.insert(p.r, part_aabb(p));
             return;
@@ -2451,23 +2419,23 @@ impl QueryGrid {
         for x in f.lo[0]..=f.hi[0] {
             for y in f.lo[1]..=f.hi[1] {
                 for z in f.lo[2]..=f.hi[2] {
-                    self.append_cell(f.level, [x, y, z], f.list, (p.r, at as u32));
+                    self.append_cell(f.level, [x, y, z], p.r);
                 }
             }
         }
         self.counts[f.level as usize] += 1;
     }
 
-    fn rebuild(&mut self, parts: &[QPart]) {
-        *self = QueryGrid::default();
-        for (at, p) in parts.iter().enumerate() {
-            self.insert(p, at);
+    fn new(parts: &[QPart]) -> Self {
+        let mut grid = Self::default();
+        for p in parts {
+            grid.insert(p);
         }
+        grid
     }
 
     fn in_box(&self, lo: Vec3, hi: Vec3) -> Option<rustc_hash::FxHashSet<Ref>> {
-        let mut refs = Vec::new();
-        if !self.in_box_into(lo, hi, &mut refs) {
+        if !(lo.is_finite() && hi.is_finite()) {
             return None;
         }
         let mut out: rustc_hash::FxHashSet<Ref> = self
@@ -2479,14 +2447,6 @@ impl QueryGrid {
             })
             .map(|(r, _)| *r)
             .collect();
-        out.extend(refs.into_iter().map(|(r, _)| r));
-        Some(out)
-    }
-
-    fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
-        if !(lo.is_finite() && hi.is_finite()) {
-            return false;
-        }
         let top = self.top();
         let lq = Self::query_level(lo, hi);
         let lr = lq.min(u32::from(top)) as u8;
@@ -2519,9 +2479,7 @@ impl QueryGrid {
             stack.push((lr, root));
             while let Some((level, key)) = stack.pop() {
                 let Some(node) = self.levels[level as usize].get(&key) else { continue };
-                // Unanchored before anchored for box overlap queries.
-                out.extend_from_slice(&node.lists[0]);
-                out.extend_from_slice(&node.lists[1]);
+                out.extend(node.parts.iter().copied());
                 if level == 0 || node.children == 0 {
                     continue;
                 }
@@ -2549,8 +2507,7 @@ impl QueryGrid {
                     for y in a[1]..=b[1] {
                         for z in a[2]..=b[2] {
                             if let Some(node) = lvl_map.get(&[x, y, z]) {
-                                out.extend_from_slice(&node.lists[0]);
-                                out.extend_from_slice(&node.lists[1]);
+                                out.extend(node.parts.iter().copied());
                             }
                         }
                     }
@@ -2560,13 +2517,12 @@ impl QueryGrid {
                 keys.sort_unstable();
                 for k in keys {
                     if let Some(node) = lvl_map.get(&k) {
-                        out.extend_from_slice(&node.lists[0]);
-                        out.extend_from_slice(&node.lists[1]);
+                        out.extend(node.parts.iter().copied());
                     }
                 }
             }
         }
-        true
+        Some(out)
     }
 }
 
@@ -2583,8 +2539,8 @@ fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, V
     let phys_scale = rustudio_physics::physics_mesh::scale(initial, size);
     let fidelity = rustudio_physics::physics_mesh::fidelity(d, r);
     if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
-        if let Some((rustudio_physics::physics_mesh::Geometry::Pieces(p), _)) =
-            rustudio_physics::physics_mesh::of_part_id(d, r)
+        if let Some(rustudio_physics::physics_mesh::Geometry::Pieces(p)) =
+            rustudio_physics::physics_mesh::of_part(d, r)
         {
             if let Some((lo, hi)) = p.bounds() {
                 return (((lo + hi) * 0.5) * phys_scale, (hi - lo) * phys_scale);
@@ -2659,13 +2615,11 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
     let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
     let collide = !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
     let query = !matches!(d.prop(r, "CanQuery"), Some(Variant::Bool(false)));
-    let touch = !matches!(d.prop(r, "CanTouch"), Some(Variant::Bool(false)));
-    let anchored = matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)));
     let mesh_class = class == "MeshPart" || doc::is_a(class, "PartOperation");
     // Studio's own collision pieces (PhysicalConfigData), which also say the
     // CollisionFidelity: the file has no such property for these classes.
     let geo = if mesh_class {
-        rustudio_physics::physics_mesh::of_part_id(d, r)
+        rustudio_physics::physics_mesh::of_part(d, r)
     } else {
         None
     };
@@ -2674,22 +2628,22 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
     } else {
         None
     };
-    let cvx = match &geo {
-        Some((rustudio_physics::physics_mesh::Geometry::Pieces(_), id)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => *id,
-        _ => 0,
+    let cvx = match geo {
+        Some(rustudio_physics::physics_mesh::Geometry::Pieces(p)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(p),
+        _ => None,
     };
     let initial = rustudio_render::scene::vec3_of(d.prop(r, "InitialSize"))
         .or_else(|| rustudio_render::scene::vec3_of(d.prop(r, "MeshSize")))
         .filter(|v| v.max_element() > 0.0)
         .unwrap_or(size);
     // The pieces sit around the part's CFrame; otherwise the drawn mesh's box.
-    let (xf, box_offset) = if cvx != 0 {
-        (xf, cvx_box_offset(cvx, initial, size))
+    let (xf, box_offset) = if let Some(pieces) = &cvx {
+        (xf, cvx_box_offset(pieces, initial, size))
     } else {
         (geometry_box(d, r, class, xf, size), Vec3::ZERO)
     };
     // CollisionFidelity: Default 0, Hull 1, Box 2, PreciseConvexDecomposition 3.
-    let mesh = mesh_class && cvx == 0 && fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
+    let mesh = mesh_class && cvx.is_none() && fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
     let shape = rustudio_physics::query_shapes::kind_of(d, r, class);
     Some(QPart {
         r,
@@ -2698,8 +2652,6 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
         box_offset,
         collide,
         query,
-        touch,
-        anchored,
         mesh,
         shape,
         cvx,
@@ -2719,7 +2671,6 @@ pub fn warm_queries(lua: &Lua) {
 pub struct QueryParts {
     parts: Vec<QPart>,
     index: rustc_hash::FxHashMap<Ref, usize>,
-    grid: QueryGrid,
     classes: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, bool>,
 }
 
@@ -2747,16 +2698,14 @@ impl QueryParts {
             stack.extend(i.children().iter().rev());
         }
         let index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
-        let mut grid = QueryGrid::default();
-        grid.rebuild(&parts);
-        QueryParts { parts, index, grid, classes }
+        QueryParts { parts, index, classes }
     }
 }
 
 impl QueryCache {
     fn start_from(&mut self, made: QueryParts, d: &Document) {
         self.index = made.index;
-        self.grid = made.grid;
+        self.grid = None;
         self.parts = std::rc::Rc::new(made.parts);
         self.part_classes.extend(made.classes);
         self.doc_id = d.id;
@@ -2772,6 +2721,15 @@ pub(super) fn set_query_parts(lua: &Lua, made: QueryParts) {
     cache.start_from(made, w.d());
     drop(w);
     lua.set_app_data(cache);
+}
+
+pub(super) fn forget_collected(lua: &Lua, freed: &[Ref]) {
+    if let Some(mut cache) = lua.app_data_mut::<QueryCache>() {
+        for r in freed {
+            cache.cutoff_extra.remove(r);
+            cache.part_refs.remove(r);
+        }
+    }
 }
 
 /// Lightweight per-step admission for `Camera:GetLargestCutoffDistance`:
@@ -2805,7 +2763,12 @@ pub fn warm_cutoff_queries(lua: &Lua) {
             c.admitted_journal = d.journal_end();
             if let Some(ws) = ws {
                 for r in tree_roots {
-                    if !d.exists(r) || query_root(d, r) != Some(ws) {
+                    if !d.exists(r) {
+                        c.cutoff_extra.remove(&r);
+                        c.part_refs.remove(&r);
+                        continue;
+                    }
+                    if query_root(d, r) != Some(ws) {
                         continue;
                     }
                     let mut stack = vec![r];
@@ -3056,7 +3019,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         // Property changes of parts already listed: class and place in
         // the tree are as they were, only these values are read again.
         // Their place in `parts`, and which of CFrame 1, Size 2,
-        // CanCollide 4, CanQuery 8, Anchored 16, CanTouch 32 changed.
+        // CanCollide 4, CanQuery 8 changed.
         c.stamp = c.stamp.wrapping_add(1);
         if c.stamp == 0 {
             c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
@@ -3068,12 +3031,12 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
         // (Names compared as interned pointers: a frame of animation
         // writes is thousands of marks, most of other properties.)
-        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 12] = [
-            "CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape", "Anchored", "CanTouch",
+        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 10] = [
+            "CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape",
             "PhysicalConfigData", "MeshId", "InitialSize", "CollisionFidelity",
         ].map(rbx_dom_weak::ustr));
         let [
-            n_cf, n_size, n_collide, n_query, n_smooth, n_shape, n_anchored, n_touch,
+            n_cf, n_size, n_collide, n_query, n_smooth, n_shape,
             n_phys_cfg, n_mesh_id, n_init_size, n_coll_fid,
         ] = NAMES.with(|k| *k);
         let ws = d.workspace();
@@ -3088,10 +3051,6 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         4
                     } else if name == n_query {
                         8
-                    } else if name == n_anchored {
-                        16
-                    } else if name == n_touch {
-                        32
                     } else {
                         0
                     };
@@ -3194,7 +3153,6 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 let get = |k: rbx_dom_weak::Ustr| {
                     inst.properties.get(&k).cloned().or_else(|| d.prop_key(r, k))
                 };
-                let old = parts[i];
                 let p = &mut parts[i];
                 let mut need_geom_box = false;
                 if bits & 1 != 0 {
@@ -3214,13 +3172,13 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         continue;
                     };
                     p.xf = xf.orthonormalized();
-                    need_geom_box = p.cvx == 0
+                    need_geom_box = p.cvx.is_none()
                         && (inst.class.as_str() == "MeshPart" || doc::is_a(inst.class.as_str(), "PartOperation"));
                 }
                 if bits & 2 != 0 {
                     p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
-                    if p.cvx != 0 {
-                        p.box_offset = cvx_box_offset(p.cvx, p.initial, p.size);
+                    if let Some(pieces) = &p.cvx {
+                        p.box_offset = cvx_box_offset(pieces, p.initial, p.size);
                     } else if inst.class.as_str() == "MeshPart" || doc::is_a(inst.class.as_str(), "PartOperation") {
                         need_geom_box = true;
                     }
@@ -3236,39 +3194,32 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 if bits & 8 != 0 {
                     p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
                 }
-                if bits & 16 != 0 {
-                    p.anchored = matches!(get(n_anchored), Some(Variant::Bool(true)));
-                }
-                if bits & 32 != 0 {
-                    p.touch = !matches!(get(n_touch), Some(Variant::Bool(false)));
-                }
-                let p = *p;
-                let old_off = !old.collide && !old.touch;
-                let new_off = !p.collide && !p.touch;
-                if ((bits & 55) != 0)
-                    && (old.xf.pos != p.xf.pos
-                        || old.xf.rot != p.xf.rot
-                        || old.size != p.size
-                        || old.anchored != p.anchored
-                        || old_off != new_off)
-                {
-                    grid.moved(&old, &p, i);
+                if bits & 3 != 0 {
+                    if let Some(grid) = grid {
+                        grid.update(p);
+                    }
                 }
             }
             rustudio_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
             for r in touched_order.drain(..) {
                 match (qpart(d, r), index.get(&r).copied()) {
                     (Some(p), Some(i)) => {
-                        grid.update(&p, i);
+                        if let Some(grid) = grid {
+                            grid.update(&p);
+                        }
                         parts[i] = p;
                     }
                     (Some(p), None) => {
-                        grid.insert(&p, parts.len());
+                        if let Some(grid) = grid {
+                            grid.insert(&p);
+                        }
                         index.insert(r, parts.len());
                         parts.push(p);
                     }
                     (None, Some(i)) => {
-                        grid.remove(r);
+                        if let Some(grid) = grid {
+                            grid.remove(r);
+                        }
                         parts.swap_remove(i);
                         index.remove(&r);
                         if let Some(moved) = parts.get(i) {
@@ -3878,11 +3829,11 @@ fn cast_swept_once(
         // wheels' casts) cost a convex sweep for nothing. None: not asked yet.
         let mut passes: Option<bool> = None;
         let mut filtered = |r: Ref| !*passes.get_or_insert_with(|| filter.passes(d, r));
-        let t = if p.cvx != 0 {
+        let t = if let Some(pieces) = &p.cvx {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
             let bxf = p.box_xf();
-            if ray.hit_obb(&bxf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
+            if ray.hit_obb(&bxf, p.size + grow * 2.0).is_none_or(|t| best.as_ref().is_some_and(|(bt, ..)| t >= *bt)) {
                 return;
             }
             if filtered(p.r) {
@@ -3891,7 +3842,7 @@ fn cast_swept_once(
             let scale = rustudio_physics::physics_mesh::scale(p.initial, p.size);
             if swept {
                 let Some((kind, size, rot)) = probe else { return };
-                let Some(shapes) = rustudio_physics::physics_mesh::shapes(p.cvx, scale, p.size) else { return };
+                let Some(shapes) = rustudio_physics::physics_mesh::shapes(pieces, scale, p.size) else { return };
                 let start = rustudio_core::math::Xform { pos: ray.origin, rot };
                 let Some((t, at, n)) =
                     rustudio_physics::query_shapes::sweep_pieces(
@@ -3910,8 +3861,7 @@ fn cast_swept_once(
                 touch = Some(at);
                 t
             } else {
-                let Some(pieces) = rustudio_physics::physics_mesh::pieces(p.cvx) else { return };
-                let Some((t, n)) = rustudio_physics::physics_mesh::ray(&pieces, &p.xf, scale, ray.origin, ray.dir, len) else {
+                let Some((t, n)) = rustudio_physics::physics_mesh::ray(pieces, &p.xf, scale, ray.origin, ray.dir, len) else {
                     return;
                 };
                 normal = Some(n);
@@ -3925,7 +3875,7 @@ fn cast_swept_once(
             };
             match probe {
                 Some((kind, size, rot)) => {
-                    if best.is_some_and(|(bt, ..)| t >= bt) || filtered(p.r) {
+                    if best.as_ref().is_some_and(|(bt, ..)| t >= *bt) || filtered(p.r) {
                         return;
                     }
                     let start = rustudio_core::math::Xform { pos: ray.origin, rot };
@@ -4034,7 +3984,7 @@ fn cast_swept_once(
         if t < 0.0 || t >= len {
             return;
         }
-        if let Some((bt, bp, ..)) = *best {
+        if let Some((bt, ref bp, ..)) = *best {
             // An exact tie: a ray takes the part filed at the lower grid
             // level (a client's ray walks the levels from the bottom up); a
             // shape's cast the first its walk meets (REE grid_order "ties, A
@@ -4045,7 +3995,7 @@ fn cast_swept_once(
             }
         }
         if !filtered(p.r) {
-            *best = Some((t, *p, normal, touch));
+            *best = Some((t, p.clone(), normal, touch));
         }
     };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
@@ -4141,7 +4091,7 @@ fn cast_swept_once(
                         }
                         scanned_all = true;
                     }
-                    if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
+                    if best.as_ref().is_some_and(|(bt, ..)| *bt <= t1) || t1 <= t0 {
                         break;
                     }
                     t0 = t1;
@@ -4388,7 +4338,7 @@ fn candidates(lua: &Lua, filter: &Filter) -> mlua::Result<std::rc::Rc<Vec<QPart>
             for i in d.dom.descendants_of(root) {
                 let r = i.referent();
                 match c.as_ref().and_then(|c| c.index.get(&r)).and_then(|k| all.get(*k)) {
-                    Some(p) if p.r == r => out.push(*p),
+                    Some(p) if p.r == r => out.push(p.clone()),
                     _ => {
                         if let Some(p) = qpart(d, r) {
                             out.push(p);
@@ -4416,12 +4366,13 @@ fn part_aabb(p: &QPart) -> (Vec3, Vec3) {
 /// from the document journal instead of a walk over Workspace and a
 /// terrain decode per path request.
 pub(crate) fn nav_world(lua: &Lua, lo: Vec3, hi: Vec3) -> mlua::Result<crate::runtime::domains::geometry::nav::NavWorld> {
-    query_parts(lua)?;
     let parts = {
-        let Some(c) = lua.app_data_ref::<QueryCache>() else {
+        let all = query_parts(lua)?;
+        let Some(mut c) = lua.app_data_mut::<QueryCache>() else {
             return Ok(Default::default());
         };
-        Some(match c.grid.in_box(lo, hi) {
+        let grid = c.grid.get_or_insert_with(|| QueryGrid::new(&all));
+        Some(match grid.in_box(lo, hi) {
             Some(refs) => {
                 let mut v: Vec<(usize, Ref)> = refs.into_iter().filter_map(|r| c.index.get(&r).map(|i| (*i, r))).collect();
                 v.sort_unstable_by_key(|e| e.0);
@@ -9526,9 +9477,14 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
                 ([bar.min.x, bar.min.y - inset], (bar.max - bar.min).to_array())
             }
             "ScreenGui" => ([0.0, 0.0], [screen[0], screen[1] - inset]),
-            "SurfaceGui" => match d.prop(r, "CanvasSize") {
-                Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
-                _ => ([0.0, 0.0], [800.0, 600.0]),
+            // (the edit DataModel hands scripts no drawn layout: one sized in
+            // PixelsPerStud answers the canvas the edit view draws it on)
+            "SurfaceGui" => match (w.mode == crate::runtime::RunMode::Edit).then(|| crate::gui::surface_studs_canvas(d, r)).flatten() {
+                Some(canvas) => ([0.0, 0.0], canvas),
+                None => match d.prop(r, "CanvasSize") {
+                    Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
+                    _ => ([0.0, 0.0], [800.0, 600.0]),
+                },
             },
             // A server has no camera to project one with: 0 x 0 (REE server
             // gui_server "billboard 0 0 @ 0 0 frame 30 30 @ 3 4").
@@ -11773,11 +11729,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 box_offset: Vec3::ZERO,
                 collide: true,
                 query: true,
-                touch: true,
-                anchored: false,
                 mesh: false,
                 shape: kind,
-                cvx: 0,
+                cvx: None,
                 initial: Vec3::ONE,
             };
             let (lo, hi) = part_aabb(&probe_part);
@@ -11802,7 +11756,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let q = if is_ws {
                             cache
                                 .as_ref()
-                                .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).copied())
+                                .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).cloned())
                         } else {
                             d.class_of(r).and_then(|cls| world_root_part(d, r, &cls))
                         };
@@ -11810,14 +11764,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         if !q.collide && !has_ti {
                             return false;
                         }
-                        if q.cvx != 0 {
+                        if let Some(q_pieces) = &q.cvx {
                             let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
-                            if let (Some(q_pieces), Some(q_hulls)) = (
-                                rustudio_physics::physics_mesh::pieces(q.cvx),
-                                rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
-                            ) {
+                            if let Some(q_hulls) = rustudio_physics::physics_mesh::overlap_hull_shapes(q_pieces, scale) {
                                 return rustudio_physics::query_shapes::part_pieces(
-                                    &xf, size, kind, &q.xf, scale, &q_pieces, &q_hulls,
+                                    &xf, size, kind, &q.xf, scale, q_pieces, &q_hulls,
                                 );
                             }
                         }
@@ -12619,15 +12570,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let probe_cvx = if class == "MeshPart" || doc::is_a(&class, "PartOperation") {
                     let fidelity = rustudio_physics::physics_mesh::fidelity(d, p);
                     if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
-                        rustudio_physics::physics_mesh::of_part_id(d, p).and_then(|(geo, id)| {
+                        rustudio_physics::physics_mesh::of_part(d, p).and_then(|geo| {
                             match geo {
-                                rustudio_physics::physics_mesh::Geometry::Pieces(pieces) if id != 0 => {
+                                rustudio_physics::physics_mesh::Geometry::Pieces(pieces) => {
                                     let initial = rustudio_render::scene::vec3_of(d.prop(p, "InitialSize"))
                                         .or_else(|| rustudio_render::scene::vec3_of(d.prop(p, "MeshSize")))
                                         .filter(|v| v.max_element() > 0.0)
                                         .unwrap_or(size);
                                     let scale = rustudio_physics::physics_mesh::scale(initial, size);
-                                    let hulls = rustudio_physics::physics_mesh::overlap_hull_shapes(id, scale)?;
+                                    let hulls = rustudio_physics::physics_mesh::overlap_hull_shapes(&pieces, scale)?;
                                     Some((scale, pieces, hulls))
                                 }
                                 _ => None,
@@ -12658,11 +12609,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 box_offset: probe_box_offset,
                 collide: true,
                 query: true,
-                touch: true,
-                anchored: false,
                 mesh: false,
                 shape: 0,
-                cvx: 0,
+                cvx: None,
                 initial: Vec3::ONE,
             };
             // The walk's box: the part's world box grown by 0.01 studs a side
@@ -12684,7 +12633,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let cache = lua.app_data_ref::<QueryCache>();
                 refs.into_iter().filter_map(|r| {
                     let c = cache.as_ref()?;
-                    c.index.get(&r).and_then(|i| c.parts.get(*i)).copied()
+                    c.index.get(&r).and_then(|i| c.parts.get(*i)).cloned()
                 }).collect::<Vec<_>>()
             } else {
                 let w = world(lua)?;
@@ -12712,14 +12661,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         return false;
                     }
                     if let Some((p_scale, p_pieces, p_hulls)) = &probe_cvx {
-                        if q.cvx != 0 {
+                        if let Some(q_pieces) = &q.cvx {
                             let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
-                            if let (Some(q_pieces), Some(q_hulls)) = (
-                                rustudio_physics::physics_mesh::pieces(q.cvx),
-                                rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
-                            ) {
+                            if let Some(q_hulls) = rustudio_physics::physics_mesh::overlap_hull_shapes(q_pieces, scale) {
                                 return rustudio_physics::query_shapes::pieces_pieces_tol(
-                                    &xf, *p_scale, p_pieces, p_hulls, &q.xf, scale, &q_pieces, &q_hulls, tol,
+                                    &xf, *p_scale, p_pieces, p_hulls, &q.xf, scale, q_pieces, &q_hulls, tol,
                                 );
                             }
                         }
@@ -12727,14 +12673,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             &q.xf, q.size, q.shape, &xf, *p_scale, p_pieces, p_hulls, tol,
                         );
                     }
-                    if q.cvx != 0 {
+                    if let Some(q_pieces) = &q.cvx {
                         let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
-                        if let (Some(q_pieces), Some(q_hulls)) = (
-                            rustudio_physics::physics_mesh::pieces(q.cvx),
-                            rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
-                        ) {
+                        if let Some(q_hulls) = rustudio_physics::physics_mesh::overlap_hull_shapes(q_pieces, scale) {
                             return rustudio_physics::query_shapes::part_pieces_tol(
-                                &xf, size, probe_kind, &q.xf, scale, &q_pieces, &q_hulls, tol,
+                                &xf, size, probe_kind, &q.xf, scale, q_pieces, &q_hulls, tol,
                             );
                         }
                     }
@@ -14487,6 +14430,154 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// A frame's gestures on GUI objects: `log` gets every GuiObject touch
+    /// event with its arguments; `touch` hands a finger to the objects under
+    /// it, bottom to top, as `Gui::input_touches` does.
+    fn gesture_client() -> Runtime {
+        let rt = device_client("iphone_14", false);
+        rt.lua.load(r#"
+            log = {}
+            local gui = Instance.new("ScreenGui", game.Players.Local.PlayerGui)
+            local function v(p) return p.X .. "," .. p.Y end
+            local function vs(ps) local t = {} for _, p in ps do table.insert(t, v(p)) end return table.concat(t, "/") end
+            function make(name, class, active, parent)
+                local o = Instance.new(class, parent or gui)
+                o.Name, o.Active = name, active
+                local function on(ev, f) o[ev]:Connect(function(...) table.insert(log, name .. "." .. ev .. " " .. f(...)) end) end
+                on("TouchTap", vs)
+                on("TouchLongPress", function(ps, st) assert(st.EnumType == Enum.UserInputState) return vs(ps) .. " " .. st.Name end)
+                on("TouchPan", function(ps, t, vel, st) return vs(ps) .. " " .. v(t) .. " " .. v(vel) .. " " .. st.Name end)
+                on("TouchPinch", function(ps, s, vel, st) return vs(ps) .. " " .. s .. " " .. vel .. " " .. st.Name end)
+                on("TouchRotate", function(ps, r, vel, st) return vs(ps) .. " " .. r .. " " .. vel .. " " .. st.Name end)
+                on("TouchSwipe", function(d, n) assert(d.EnumType == Enum.SwipeDirection) return d.Name .. " " .. n end)
+                return o
+            end
+            function touch(id, x, y, ...)
+                __rs_touch_event("Began", id, x, y, 0, 0, true)
+                for _, o in {...} do __rs_touch_ui(o, __rs_touch_object(id)) end
+            end
+            function move(id, x, y) __rs_touch_event("Moved", id, x, y, 1, 0, true) end
+            function lift(id, x, y) __rs_touch_event("Ended", id, x, y, 0, 0, true) end
+            function gesture(kind, ...) __rs_touch_event(kind, nil, nil, nil, nil, nil, true, ...) end
+        "#).exec().unwrap();
+        rt
+    }
+
+    fn gesture_log(rt: &Runtime, src: &str) -> Vec<String> {
+        rt.lua.load(src).exec().unwrap();
+        rt.dispatch();
+        rt.lua.load("local l = log; log = {}; return l").eval().unwrap()
+    }
+
+    #[test]
+    fn gestures_reach_the_gui_object_under_the_finger() {
+        let rt = gesture_client();
+        // (the docs' samples: an Active frame hears the gesture on an inner
+        // one that isn't, with the finger anywhere once it has begun)
+        assert_eq!(
+            gesture_log(&rt, r#"
+                back = make("Back", "Frame", true)
+                outer = make("Outer", "Frame", true)
+                inner = make("Inner", "Frame", false, outer)
+                touch(1, 10, 20, back, outer, inner)
+                gesture("LongPress", {10, 20}, "Begin")
+                move(1, 900, 20)
+                gesture("LongPress", {900, 20}, "Change")
+                lift(1, 900, 20)
+                gesture("LongPress", {900, 20}, "End")
+            "#),
+            ["Outer.TouchLongPress 10,20 Begin", "Outer.TouchLongPress 900,20 Change", "Outer.TouchLongPress 900,20 End"]
+        );
+        assert_eq!(
+            gesture_log(&rt, r#"
+                touch(2, 10, 20, outer, inner)
+                move(2, 30, 20)
+                gesture("Pan", {30, 20}, {20, 0}, {100, 5}, "Begin")
+                lift(2, 30, 20)
+                gesture("Pan", {30, 20}, {20, 0}, {0, 0}, "End")
+                gesture("Swipe", "Right", 1)
+                touch(3, 5, 6, outer)
+                lift(3, 5, 6)
+                gesture("Tap", {5, 6})
+            "#),
+            ["Outer.TouchPan 30,20 20,0 100,5 Begin", "Outer.TouchPan 30,20 20,0 0,0 End", "Outer.TouchSwipe Right 1", "Outer.TouchTap 5,6"]
+        );
+        // two fingers, the first on nothing (the simulator's mirrored one)
+        assert_eq!(
+            gesture_log(&rt, r#"
+                touch(4, 100, 100)
+                touch(5, 200, 100, outer)
+                gesture("Pinch", {100, 100, 200, 100}, 2, 3, "Begin")
+                gesture("Rotate", {100, 100, 200, 100}, 0.5, 4, "Begin")
+                lift(4, 100, 100)
+                lift(5, 200, 100)
+                gesture("Pinch", {200, 100}, 2, 0, "End")
+                gesture("Rotate", {100, 100, 200, 100}, 0.5, 0, "End")
+            "#),
+            [
+                "Outer.TouchPinch 100,100/200,100 2 3 Begin",
+                "Outer.TouchRotate 100,100/200,100 0.5 4 Begin",
+                "Outer.TouchPinch 200,100 2 0 End",
+                "Outer.TouchRotate 100,100/200,100 0.5 0 End",
+            ]
+        );
+    }
+
+    #[test]
+    fn gestures_follow_what_sinks_the_touch() {
+        let rt = gesture_client();
+        // a button under an Active frame is the one pressed; nothing Active
+        // hears nothing; a finger on the world isn't given to another's object
+        assert_eq!(
+            gesture_log(&rt, r#"
+                button = make("Button", "TextButton", true)
+                cover = make("Cover", "Frame", true)
+                plain = make("Plain", "Frame", false)
+                touch(1, 10, 10, button, cover)
+                lift(1, 10, 10)
+                gesture("Tap", {10, 10})
+                touch(2, 10, 10, plain)
+                lift(2, 10, 10)
+                gesture("Tap", {10, 10})
+                touch(3, 10, 10, button)
+                touch(4, 500, 300)
+                gesture("LongPress", {500, 300}, "Begin")
+                gesture("LongPress", {10, 10}, "Begin")
+                gesture("LongPress", {501, 300}, "Change")
+                lift(3, 10, 10)
+                gesture("LongPress", {10, 10}, "End")
+                lift(4, 501, 300)
+                gesture("LongPress", {501, 300}, "End")
+            "#),
+            ["Button.TouchTap 10,10", "Button.TouchLongPress 10,10 Begin", "Button.TouchLongPress 10,10 End"]
+        );
+    }
+
+    #[test]
+    fn a_scroller_taking_the_finger_ends_its_gestures() {
+        let rt = gesture_client();
+        let r = {
+            rt.lua.load(r#"row = make("Row", "TextButton", true) touch(7, 10, 10, row) gesture("LongPress", {10, 10}, "Begin")"#).exec().unwrap();
+            let w = world(&rt.lua).unwrap();
+            let d = w.d();
+            let row = d.dom.descendants().find(|i| i.name == "Row").unwrap().referent();
+            row
+        };
+        crate::gui::share().touch_taken.push((r, 7));
+        assert_eq!(
+            gesture_log(&rt, r#"
+                move(7, 10, 60)
+                gesture("LongPress", {10, 60}, "Change")
+                gesture("Pan", {10, 60}, {0, 50}, {0, 9}, "Begin")
+                lift(7, 10, 60)
+                gesture("LongPress", {10, 60}, "End")
+                gesture("Pan", {10, 60}, {0, 50}, {0, 0}, "End")
+                gesture("Swipe", "Down", 1)
+            "#),
+            ["Row.TouchLongPress 10,10 Begin", "Row.TouchLongPress 10,60 End"]
+        );
+    }
+
     #[test]
     fn touch_keycodes_drive_input_actions() {
         // Roblox's Input Action System player scripts (InputContexts.rbxp):
@@ -15542,6 +15633,52 @@ print("away", f(workspace:Raycast(Vector3.new(110, 0, 0), Vector3.new(0, 0, -20)
         assert!(out.iter().any(|l| l.starts_with("cached Workspace.Ghost.P")), "{text}");
         assert!(out.iter().any(|l| *l == "ghost nil nil 0"), "{text}");
         assert!(out.iter().any(|l| *l == "away nil 0"), "{text}");
+    }
+
+    #[test]
+    fn navigation_grid_is_lazy_and_tracks_live_parts() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local p = Instance.new("Part")
+            p.Name = "Probe"
+            p.Anchored = true
+            p.Position = Vector3.new(0, 5000, 0)
+            p.Parent = workspace
+            assert(workspace:Raycast(p.Position + Vector3.yAxis * 10, -Vector3.yAxis * 20).Instance == p)
+        "#).exec().unwrap();
+        warm_cutoff_queries(&rt.lua);
+        assert!(rt.lua.app_data_ref::<QueryCache>().unwrap().grid.is_none());
+        let nearby = |x| {
+            let pos = Vec3::new(x, 5000.0, 0.0);
+            nav_world(&rt.lua, pos - Vec3::ONE, pos + Vec3::ONE).unwrap().parts.unwrap()
+        };
+        let initial = nearby(0.0);
+        assert_eq!(initial.len(), 1);
+        rt.lua.load("workspace.Probe.Position = Vector3.new(1000, 5000, 0)").exec().unwrap();
+        assert!(nearby(0.0).is_empty());
+        assert_eq!(nearby(1000.0), initial);
+        rt.lua.load("workspace.Probe:Destroy()").exec().unwrap();
+        assert!(nearby(1000.0).is_empty());
+    }
+
+    #[test]
+    fn camera_cutoff_releases_collected_parts_without_another_query() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        warm_cutoff_queries(&rt.lua);
+        rt.lua.load("Instance.new('Part', workspace).Name = 'Transient'").exec().unwrap();
+        warm_cutoff_queries(&rt.lua);
+        let part = *rt.lua.app_data_ref::<QueryCache>().unwrap().cutoff_extra.iter().next().unwrap();
+        rt.lua.load("workspace.Transient:Destroy()").exec().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        assert!(rt.collect(&|_| false, 1000).contains(&part));
+        let cache = rt.lua.app_data_ref::<QueryCache>().unwrap();
+        assert!(!cache.cutoff_extra.contains(&part));
+        assert!(!cache.part_refs.contains_key(&part));
     }
 
     /// Camera:GetLargestCutoffDistance only reads the query cache: a part

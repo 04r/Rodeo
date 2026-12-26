@@ -9,7 +9,7 @@
 //! - **Tools** (tools.rs, exec.rs): the place tree, properties, scripts,
 //!   Luau with return values in the edit / server / client DataModels,
 //!   projects and models applied, plugins loaded at runtime, Play / Stop and
-//!   input, screenshots, Output with a cursor, place files, Team Create
+//!   input, screenshots and recordings, Output with a cursor, place files, Team Create
 //!   status / drafts / waiting.
 //! - **Safety**: localhost only, the token, tool groups the person turns
 //!   on in the panel (live Team Create writes off by default), optional
@@ -32,12 +32,15 @@ mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use exec::base64;
+#[cfg(unix)]
+pub(crate) use exec::NOT_DRAWN;
 #[cfg(not(target_arch = "wasm32"))]
 mod monetization;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_relay;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_apply;
+mod record;
 pub mod server;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
@@ -271,9 +274,12 @@ pub(crate) enum Op {
         requested: bool,
         settled: bool,
         asked: Instant,
-        /// `Game::frame_no` when asked: the shot is a frame drawn after it,
-        /// so a camera moved in the same call (frame_shot) is in the picture.
+        /// The pictures counted (`Mcp::views`) when asked: the shot is one
+        /// drawn after them, so a camera moved in the same call (frame_shot)
+        /// is in it.
         after: u64,
+        /// `frame_shot`: the editor camera was put somewhere for it.
+        aimed: bool,
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
@@ -281,6 +287,8 @@ pub(crate) enum Op {
     /// on screen, saved once two frames are drawn after `after`.
     #[cfg(not(target_arch = "wasm32"))]
     ShotPath { poses: Vec<(glam::Vec3, glam::Vec3)>, dir: PathBuf, next: usize, after: u64 },
+    /// `record_view`: pictures of the 3D view over time.
+    Record(Box<record::Recording>),
     Play { want: bool },
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
@@ -347,6 +355,7 @@ pub struct Mcp {
     pub panel_open: bool,
     pub tab: ui::Tab,
     pub output: OutputMirror,
+    pub(crate) views: exec::DrawnViews,
     next_id: u64,
     /// The person allowed every call until the window closes.
     pub allow_all: bool,
@@ -386,6 +395,7 @@ impl Default for Mcp {
             panel_open: false,
             tab: ui::Tab::Settings,
             output: OutputMirror::default(),
+            views: Default::default(),
             next_id: 1,
             allow_all: false,
             started: false,

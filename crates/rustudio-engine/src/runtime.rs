@@ -18410,6 +18410,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
         }
         domains::world::forget_collected(lua, &freed);
+        crate::spatial_grid::forget_collected(lua, &gone);
+        ext::forget_collected(lua, &freed);
         freed
     }
 
@@ -26263,6 +26265,31 @@ mod weld_offset_tests {
             print('group preserved')
         "#);
         assert!(out.iter().any(|(_, s)| s.starts_with("group preserved")), "{out:?}");
+    }
+
+    #[test]
+    fn workspace_calculate_jump_matches_studio() {
+        // RobloxScriptSecurity, so a game script is refused (as in Studio);
+        // a CoreScript gets Studio's values: CalculateJumpHeight(196.2, 50)
+        // is 7.1585116386414 there.
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        let r = security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua
+                .load(r#"
+                    print("jump-height", math.abs(workspace:CalculateJumpHeight(196.2, 50) - 7.1585116386414) < 1e-6)
+                    print("jump-power", math.abs(workspace:CalculateJumpPower(196.2, 7.1585116386414) - 50) < 1e-6)
+                    print("jump-distance", math.abs(workspace:CalculateJumpDistance(196.2, 50, 16) - 16 * 2 * 53 / 196.2) < 1e-9)
+                "#)
+                .set_name("=core")
+                .exec()
+        });
+        assert!(r.is_ok(), "{r:?}");
+        let out = rt.leave().output;
+        for tag in ["jump-height", "jump-power", "jump-distance"] {
+            assert!(out.iter().any(|(_, t)| t.starts_with(&format!("{tag} true"))), "{tag}: {out:?}");
+        }
     }
 
     #[test]

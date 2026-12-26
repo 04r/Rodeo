@@ -45,6 +45,7 @@ pub mod paths;
 pub mod test_files;
 pub mod platform;
 pub mod thermal;
+pub mod export_outcome;
 #[cfg(target_os = "ios")]
 pub mod ios_ffi;
 #[cfg(target_os = "android")]
@@ -84,6 +85,7 @@ pub mod authority;
 pub mod game_settings;
 pub mod experience_security;
 pub mod mobile_layout;
+pub mod replace_file;
 pub mod rustudio_settings;
 pub mod fbx;
 pub mod fixed_sim;

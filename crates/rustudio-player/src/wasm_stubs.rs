@@ -590,7 +590,7 @@ pub mod play_worker {
         pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
         pub(crate) backpack_on: bool,
         pub(crate) emotes_on: bool,
-        pub(crate) hotbar: Vec<(String, String, bool)>,
+        pub(crate) hotbar: Vec<rustudio_engine::gui::HotbarSlot>,
         pub(crate) status: String,
         pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
         pub(crate) sim_steps: Option<u64>,

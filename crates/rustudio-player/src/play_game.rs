@@ -32,6 +32,18 @@ pub struct Pointer {
     pub side: Side,
 }
 
+impl Pointer {
+    /// The same pointer over a GUI: whoever resolves its ray later (the
+    /// gameplay worker) leaves it without a ClickDetector.
+    pub(crate) fn covered(self) -> Self {
+        Self { click: Some((Ref::none(), self.origin)), ..self }
+    }
+
+    fn is_covered(&self) -> bool {
+        self.click.is_some_and(|(r, _)| r.is_none())
+    }
+}
+
 /// Input the viewport collected for the next play tick.
 #[derive(Default)]
 pub struct PlayInput {
@@ -113,6 +125,14 @@ fn tool_handle(d: &Document, tool: Ref) -> Option<Ref> {
     d.dom.get_by_ref(tool)?.children().iter().copied().find(|c| {
         d.dom.get_by_ref(*c).is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
     })
+}
+
+/// The text over a tool's hotbar slot while the mouse is on it.
+fn tool_tip(d: &Document, tool: Ref) -> String {
+    match d.prop(tool, "ToolTip") {
+        Some(Variant::String(s)) => s,
+        _ => String::new(),
+    }
 }
 
 /// Roblox `Tool.RequiresHandle` defaults to `true`: if `true`, the Tool must
@@ -279,6 +299,8 @@ pub struct GameState {
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
+    /// The cursor image of the detector under the mouse or being dragged.
+    pub(super) detector_icon: Option<String>,
     equipped: Option<Equipped>,
     active_server_tool: Option<Ref>,
     active_client_tool: Option<Ref>,
@@ -1300,6 +1322,42 @@ fn click_see_through(d: &Document, part: Ref) -> bool {
     f32_prop(d, part, "Transparency", 0.0) > mech::CLICK_SEE_THROUGH && click_detector_in(d, part).is_none()
 }
 
+/// Studio's own DragDetector cursors (content/textures/Cursors/DragDetector),
+/// for the "default icon" of a blank CursorIcon / ActivatedCursorIcon.
+const DRAG_HOVER_CURSOR: &str = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png";
+const DRAG_ACTIVE_CURSOR: &str = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png";
+
+fn cursor_property(d: &Document, detector: Ref, name: &str) -> Option<String> {
+    rustudio_render::scene::content_string(d.prop(detector, name)).filter(|id| !id.trim().is_empty())
+}
+
+/// The cursor image over `part`, met at `hit`, for a character at `root`:
+/// the CursorIcon of the deepest ClickDetector or DragDetector above it (the
+/// first of siblings), when that one is on and in reach. None leaves the
+/// cursor as it is; a blank ClickDetector's default is the system's hand.
+fn hover_icon(d: &Document, part: Ref, hit: Vec3, root: Option<Vec3>) -> Option<String> {
+    let ws = d.workspace()?;
+    let mut at = part;
+    while at.is_some() && at != ws {
+        let inst = d.dom.get_by_ref(at)?;
+        for &c in inst.children() {
+            let Some(class) = d.class_of(c) else { continue };
+            if class == "ClickDetector" {
+                return cursor_property(d, c, "CursorIcon").filter(|_| reach_in(d, c, hit, root));
+            }
+            if class == "DragDetector" {
+                // A drag measures its reach to the part's middle (play_drag.rs).
+                let middle = rustudio_render::scene::xform_of(d, part).map_or(hit, |x| x.pos);
+                let on = !matches!(d.prop(c, "Enabled"), Some(Variant::Bool(false)));
+                return (on && reach_in(d, c, middle, root))
+                    .then(|| cursor_property(d, c, "CursorIcon").unwrap_or_else(|| DRAG_HOVER_CURSOR.into()));
+            }
+        }
+        at = inst.parent();
+    }
+    None
+}
+
 fn click_detector_in(d: &Document, part: Ref) -> Option<Ref> {
     {
         let ws = d.workspace()?;
@@ -1345,6 +1403,23 @@ impl Game {
             return rustudio_render::scene::xform_of(cd, root).map(|xf| xf.pos);
         }
         None
+    }
+
+    /// The cursor image a detector asks for: ActivatedCursorIcon while one is
+    /// dragged, else the CursorIcon of the one under the mouse. The client's
+    /// DataModel is read, where its scripts set them.
+    fn detector_cursor(&self) -> Option<String> {
+        let s = self.play.as_ref()?;
+        let client = s.other_doc.as_ref();
+        if let Some(det) = super::drag_input::active_detector() {
+            let copy = client.and_then(|cd| Some((cd, *s.map.s2c.get(&det)?)));
+            let (d, det) = copy.unwrap_or((&self.doc, det));
+            return Some(cursor_property(d, det, "ActivatedCursorIcon").unwrap_or_else(|| DRAG_ACTIVE_CURSOR.into()));
+        }
+        let p = s.game.last_pointer?;
+        let (part, at) = p.click?;
+        let d = if p.side == Side::Client { client.unwrap_or(&self.doc) } else { &self.doc };
+        hover_icon(d, part, at, self.character_pos())
     }
 
     fn in_reach(&self, detector: Ref, hit: Vec3) -> bool {
@@ -1540,6 +1615,10 @@ impl Game {
 
         // DragDetectors
         self.guest_drag_detectors(&input.buttons, out_actions);
+        let icon = self.detector_cursor();
+        if let Some(s) = self.play.as_mut() {
+            s.game.detector_icon = icon;
+        }
 
         // Hotbar reorder
         for (from, to) in input.slot_moves {
@@ -1920,6 +1999,10 @@ impl Game {
 
         // DragDetector drags (play_drag.rs).
         self.drag_detectors(&input.buttons);
+        let icon = self.detector_cursor();
+        if let Some(s) = self.play.as_mut() {
+            s.game.detector_icon = icon;
+        }
 
         for (from, to) in input.slot_moves {
             if let Some(s) = self.play.as_mut() {
@@ -5177,6 +5260,9 @@ impl Game {
                     if interact.clicked() && self.hotbar_mouse_drag.is_none() {
                         slots.push(n);
                     }
+                    if interact.hovered() && self.hotbar_mouse_drag.is_none() {
+                        self.gui.draw_hotbar_tip(&ctx, &painter, &mut self.assets, r, &info[n].tip);
+                    }
                 }
             }
             if !native_touch_hotbar {
@@ -5463,10 +5549,7 @@ impl Game {
             }
             if !menu {
                 s.game.input.pointer = if over_gui && !touch_pointer_override {
-                    pointer.map(|mut p| {
-                        p.click = None;
-                        p
-                    })
+                    pointer.map(Pointer::covered)
                 } else {
                     pointer
                 };
@@ -5478,7 +5561,8 @@ impl Game {
             s.game.input.slots.extend(slots);
             s.game.input.slot_moves.extend(slot_moves);
             s.game.input.drop_tool |= drop_tool;
-            if s.game.clickable && !menu && !over_gui && !studio {
+            let image_drawn = ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+            if s.game.clickable && !menu && !over_gui && !studio && !image_drawn {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
@@ -5527,7 +5611,7 @@ impl Game {
         rustudio_engine::gui::Gui::hotbar_rects(hotbar_rect, count)
     }
 
-    pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {
+    pub(crate) fn play_hotbar(&self) -> Vec<rustudio_engine::gui::HotbarSlot> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
         if let Some(view) = self.active_client_view() {
             return view.hotbar.clone();
@@ -5551,7 +5635,7 @@ impl Game {
                     let texture = rustudio_render::scene::content_string(cd.prop(tool, "TextureId"))
                         .unwrap_or_default();
                     let is_eq = cmodel.is_some() && Some(inst.parent()) == cmodel;
-                    Some((name, texture, is_eq))
+                    Some(rustudio_engine::gui::HotbarSlot { name, texture, tip: tool_tip(cd, tool), equipped: is_eq })
                 })
                 .collect();
         }
@@ -5562,7 +5646,8 @@ impl Game {
             let name = d.and_then(|d| d.dom.get_by_ref(tool)).map(|i| i.name.clone()).unwrap_or_default();
             let texture = rustudio_render::scene::content_string(d.and_then(|d| d.prop(tool, "TextureId")))
                 .unwrap_or_default();
-            (name, texture, Some(tool) == equipped)
+            let tip = d.map(|d| tool_tip(d, tool)).unwrap_or_default();
+            rustudio_engine::gui::HotbarSlot { name, texture, tip, equipped: Some(tool) == equipped }
         }).collect()
     }
 
@@ -5590,7 +5675,11 @@ impl Game {
             Some((r, t)) if hit.is_none_or(|(_, at)| (at - ray.origin).length() > t) => Some((r, ray.at(t))),
             _ => hit,
         };
-        pointer.click = near(self.click_pick(pointer.side, &ray, pointer.hit));
+        pointer.click = if pointer.is_covered() {
+            None
+        } else {
+            near(self.click_pick(pointer.side, &ray, pointer.hit))
+        };
         pointer.hit = near(pointer.hit);
         pointer
     }
@@ -6277,6 +6366,88 @@ mod click_tests {
         assert!(!click_see_through(&d, clickable), "a Transparency 1 part with a ClickDetector is clicked");
     }
 
+    /// The deepest detector's icon, within its reach, and a DragDetector's
+    /// own default when it names none.
+    #[test]
+    fn a_detector_shows_its_cursor_icon_in_reach() {
+        use rbx_dom_weak::types::{Content, ContentId};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let p = part(&mut d, model, 0.0);
+        let outer = detector(&mut d, model, 32.0);
+        let (near, far) = (Some(Vec3::ZERO), Some(Vec3::X * 40.0));
+        let icon = |d: &Document, root| hover_icon(d, p, Vec3::ZERO, root);
+        assert_eq!(icon(&d, near), None, "a blank icon leaves the cursor as it is");
+        d.set_prop_live(outer, ustr("CursorIcon"), Variant::ContentId(ContentId::from("rbxassetid://1".to_string())));
+        assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://1"));
+        assert_eq!(icon(&d, far), None, "out of MaxActivationDistance");
+        let drag = d.dom.insert(p, InstanceBuilder::new("DragDetector").with_property("MaxActivationDistance", 32.0f32));
+        assert_eq!(icon(&d, near).as_deref(), Some(DRAG_HOVER_CURSOR), "the deepest detector decides");
+        d.set_prop_live(drag, ustr("CursorIconContent"), Variant::Content(Content::from_uri("rbxassetid://2")));
+        assert_eq!(icon(&d, near).as_deref(), Some("rbxassetid://2"), "CursorIconContent is the same icon");
+        assert_eq!(icon(&d, far), None);
+        d.set_prop_live(drag, ustr("Enabled"), Variant::Bool(false));
+        assert_eq!(icon(&d, near), None, "a DragDetector that is off shows nothing");
+    }
+
+    /// The order of the cursor's sources: a detector in reach, then
+    /// UserInputService.MouseIcon, then Mouse.Icon; no detector through a GUI.
+    #[test]
+    fn a_detector_icon_wins_over_the_mouse_icons() {
+        let mut game = Game::new(None);
+        game.show_core_gui = false;
+        let ws = game.doc.workspace().unwrap();
+        let part = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+        game.doc.dom.insert(
+            part,
+            InstanceBuilder::new("ClickDetector")
+                .with_property("MaxActivationDistance", 1000.0f32)
+                .with_property("CursorIcon", rbx_dom_weak::types::ContentId::from("rbxassetid://1".to_string())),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // (Play works on a copy: its refs, on the side in front)
+        let side = game.play.as_ref().unwrap().showing;
+        let ws = game.doc.workspace().unwrap();
+        let target = game.doc.find_named(ws, "Target").expect("the part in Play");
+        let mut shown = |code: &str, click: Option<Ref>| {
+            assert_eq!(game.run_luau(Side::Client, code), None);
+            let s = game.play.as_mut().unwrap();
+            s.game.input.pointer = Some(Pointer {
+                origin: Vec3::ZERO,
+                dir: Vec3::NEG_Z,
+                hit: None,
+                click: click.map(|r| (r, Vec3::ZERO)),
+                xy: [0.0; 2],
+                view: [800.0, 600.0],
+                side,
+            });
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.play.as_ref().unwrap().cursor_image.clone().unwrap_or_default()
+        };
+        let mouse = r#"game:GetService("Players").LocalPlayer:GetMouse().Icon = "rbxassetid://3""#;
+        let uis = r#"game:GetService("UserInputService").MouseIcon = "rbxassetid://2""#;
+        assert_eq!(shown(mouse, None), "rbxassetid://3");
+        assert_eq!(shown(uis, None), "rbxassetid://2", "MouseIcon over Mouse.Icon");
+        assert_eq!(shown("", Some(target)), "rbxassetid://1", "the detector over both");
+        assert_eq!(shown("", None), "rbxassetid://2", "back once it is left");
+        let pointer = Pointer {
+            origin: Vec3::Y * 100.0,
+            dir: Vec3::NEG_Y,
+            hit: None,
+            click: None,
+            xy: [0.0; 2],
+            view: [800.0, 600.0],
+            side: Side::Client,
+        };
+        assert!(game.resolve_play_pointer(pointer).click.is_some(), "the baseplate below");
+        assert!(game.resolve_play_pointer(pointer.covered()).click.is_none(), "a GUI covers it");
+    }
+
     #[test]
     fn detector_in_a_model_above_the_part() {
         let mut d = Document::new_place();
@@ -6773,7 +6944,7 @@ mod world_mouse_tests {
         game.show_core_gui = true;
         game.play_shows_client = true;
         let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
-        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool"));
+        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool").with_property("ToolTip", "Tap to use"));
         game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
         game.start_play_joined();
 
@@ -6788,6 +6959,7 @@ mod world_mouse_tests {
         game.viewport_rect = rect;
         let slot_rects = game.native_hotbar_rects(rect);
         assert_eq!(slot_rects.len(), 1);
+        assert_eq!(game.play_hotbar()[0].tip, "Tap to use", "Tool.ToolTip");
         let tap_pos = slot_rects[0].center();
 
         for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {

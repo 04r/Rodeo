@@ -4115,6 +4115,14 @@ impl Gui {
         self.events.push(GuiEvent::Fire(t.r, "InputEnded", vec![GuiArg::Input { button: 1, began: false, x, y }]));
     }
 
+    /// Notes that finger `id` is `by`'s from now on (GuiShare::touch_taken).
+    fn take_touch(by: Ref, id: u32) {
+        let mut sh = super::share();
+        if !sh.touch_taken.contains(&(by, id)) {
+            sh.touch_taken.push((by, id));
+        }
+    }
+
     /// Real multi-touch input (simultaneous fingers on phones / tablets):
     /// each finger independently hit-tests GUI objects and fires Touch
     /// InputObjects + button/TextBox activation, returning `(touch_id, hit_gui)`.
@@ -4295,6 +4303,9 @@ impl Gui {
                                     mode,
                                 },
                             );
+                            if thumb_grab {
+                                Self::take_touch(sf.r, id);
+                            }
                         }
                     } else if drag_target.is_none() {
                         if let Some((host, pl, vertical)) = under.iter().rev().find_map(|h| {
@@ -4426,8 +4437,9 @@ impl Gui {
                     let mut dragging_now = false;
                     if let Some(&mut (d, start, ref mut moved)) = self.touch_dragging.get_mut(&id) {
                         dragging_now = true;
-                        if (p - start).length() > 8.0 {
+                        if (p - start).length() > 8.0 && !*moved {
                             *moved = true;
+                            Self::take_touch(d, id);
                         }
                         super::share().drags.push((d, 1, x, y));
                     }
@@ -4437,6 +4449,7 @@ impl Gui {
                     let mut scrolling_now = false;
                     if let Some(ts) = self.touch_scroll.get_mut(&id) {
                         scrolling_now = true;
+                        let was_dragging = ts.dragging;
                         let step = p - ts.last;
                         match ts.mode {
                             TouchScrollMode::ThumbY(ratio) => {
@@ -4488,6 +4501,9 @@ impl Gui {
                                     cancel_press = true;
                                 }
                             }
+                        }
+                        if ts.dragging && !was_dragging {
+                            Self::take_touch(ts.sf, id);
                         }
                         ts.last = p;
                     }
@@ -4631,13 +4647,6 @@ impl Gui {
                                     ));
                                     self.last_click = Some(pr);
                                 }
-                            }
-                            if release_on_pressed {
-                                self.events.push(GuiEvent::Fire(
-                                    pr,
-                                    "TouchTap",
-                                    vec![GuiArg::TouchPositions(vec![[x, y]])],
-                                ));
                             }
                         }
                     }
@@ -5089,8 +5098,11 @@ impl Gui {
                 }
             }
             if let (Some((d, start, drag_moved)), Some(p)) = (self.dragging.as_mut(), pointer) {
-                if (p - *start).length() > 6.0 {
+                if (p - *start).length() > 6.0 && !*drag_moved {
                     *drag_moved = true;
+                    if let Some(id) = self.touch_id {
+                        Self::take_touch(*d, id);
+                    }
                 }
                 let (x, y) = gui_xy(p);
                 super::share().drags.push((*d, 1, x, y));
@@ -5270,11 +5282,17 @@ impl Gui {
                             if canvas[1] > win[1] + 1.0 && in_vbar {
                                 let ratio = (canvas[1] / win[1].max(1.0)).clamp(1.0, 40.0);
                                 self.mouse_scroll_drag = Some((sf.r, false, ratio, p));
+                                if let Some(id) = self.touch_id {
+                                    Self::take_touch(sf.r, id);
+                                }
                                 started_scroll_drag = true;
                                 took = true;
                             } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
                                 let ratio = (canvas[0] / win[0].max(1.0)).clamp(1.0, 40.0);
                                 self.mouse_scroll_drag = Some((sf.r, true, ratio, p));
+                                if let Some(id) = self.touch_id {
+                                    Self::take_touch(sf.r, id);
+                                }
                                 started_scroll_drag = true;
                                 took = true;
                             }
@@ -5541,6 +5559,9 @@ impl Gui {
                                         };
                                         let is_thumb = matches!(mode, TouchScrollMode::ThumbY(_) | TouchScrollMode::ThumbX(_));
                                         if is_thumb {
+                                            if let Some(id) = self.touch_id {
+                                                Self::take_touch(sf.r, id);
+                                            }
                                             if let Some((pr, _)) = self.pressed.take() {
                                                 super::share().pressed = None;
                                                 self.events.push(GuiEvent::GuiStateChanged(pr));
@@ -5602,6 +5623,9 @@ impl Gui {
                                                 let vert = total.y.abs() >= total.x.abs();
                                                 if (vert && can_y) || (!vert && can_x) {
                                                     ts.dragging = true;
+                                                    if let Some(id) = self.touch_id {
+                                                        Self::take_touch(ts.sf, id);
+                                                    }
                                                     let dx = if can_x { -total.x } else { 0.0 };
                                                     let dy = if can_y { -total.y } else { 0.0 };
                                                     self.events.push(GuiEvent::TouchScroll(ts.sf, [dx, dy]));
@@ -6562,6 +6586,13 @@ impl Gui {
                 _ => h.button || h.textbox,
             }
         };
+        // GuiService.GuiNavigationEnabled off: no default navigation of the
+        // game's GUI (Roblox's docs). What a script selected can still be
+        // activated or left (estimate); the core menu is not the game's.
+        let game_nav = boolp(doc, gs, "GuiNavigationEnabled", true);
+        // AutoSelectGuiEnabled off: Select and `\` start no navigation, a
+        // script sets SelectedObject for that (Roblox's docs).
+        let auto_select = game_nav && boolp(doc, gs, "AutoSelectGuiEnabled", true);
         if toggle_nav {
             let mut sh = super::share();
             if !sh.ui_nav_toggle_disabled {
@@ -6580,8 +6611,15 @@ impl Gui {
                     sh.selection_visible = false;
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
-                } else {
-                    let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
+                } else if auto_select {
+                    // The lowest SelectionOrder starts (Roblox's docs), the
+                    // first drawn of equal ones.
+                    let order = |h: &&Hit| match doc.prop(h.r, "SelectionOrder") {
+                        Some(Variant::Int32(n)) => i64::from(n),
+                        Some(Variant::Int64(n)) => n,
+                        _ => 0,
+                    };
+                    let found = self.hit_iter().filter(|h| is_selectable(h)).min_by_key(order).map(|h| h.r);
                     if let Some(hr) = found {
                         sh.selection_visible = true;
                         drop(sh);
@@ -6630,6 +6668,9 @@ impl Gui {
             }
         }
         let Some((dx, dy, prop)) = dir else { return };
+        if !is_core && !game_nav {
+            return;
+        }
         super::share().selection_visible = true;
         let emit_select = |events: &mut Vec<GuiEvent>, target: Ref| {
             if is_core {
@@ -7305,6 +7346,16 @@ impl Gui {
                 char_players.push((ch, team_rgb, display_name));
             }
         }
+        // The viewer's Humanoid decides for every name; without one, each
+        // name's own does (Roblox's Humanoid.NameOcclusion page).
+        let team_of = |ch: Ref| char_players.iter().find(|(c, ..)| *c == ch).and_then(|(_, team, _)| *team);
+        let my_team = local_char.and_then(team_of);
+        let viewer_occlusion = local_char
+            .and_then(|ch| d.find_child(ch, "Humanoid"))
+            .map(|h| super::names::occlusion(d, h));
+        if let Some(sight) = &mut self.name_sight {
+            sight.wanted.clear();
+        }
         let fade_alpha = |dist: f32, max_d: f32| -> f32 {
             if max_d <= 0.0 || !max_d.is_finite() || dist >= max_d {
                 0.0
@@ -7409,6 +7460,12 @@ impl Gui {
                 || center.y > rect.max.y + 120.0
             {
                 continue;
+            }
+            let mode = viewer_occlusion.unwrap_or_else(|| super::names::occlusion(d, hum));
+            if let Some(sight) = &mut self.name_sight {
+                if super::names::occludes(mode, my_team, team_of(model)) && !sight.sees(hum, head) {
+                    continue;
+                }
             }
             let font_size = if cam_dist < 20.0 {
                 24.0
@@ -8148,6 +8205,17 @@ impl SurfaceGeo {
             canvas,
         })
     }
+}
+
+/// The canvas a SurfaceGui draws on, read without a camera: with SizingMode
+/// PixelsPerStud its face's studs times PixelsPerStud, as `SurfaceGeo::new`
+/// works it out; None when that is its CanvasSize, or it is on no part.
+pub(crate) fn surface_studs_canvas(d: &Document, g: Ref) -> Option<[f32; 2]> {
+    let spec = SurfaceSpec::read(d, g)?;
+    let pps = spec.pixels_per_stud?;
+    let h = vec3_of(d.prop(spec.host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
+    let (_, right, up) = surface_face_axes(spec.face);
+    Some([(right * h).length() * 2.0 * pps, (up * h).length() * 2.0 * pps])
 }
 
 /// A SurfaceGui's face (Enum.NormalId: Right 0, Top 1, Back 2, Left 3,
@@ -10270,6 +10338,7 @@ mod image_waiter_tests {
         assert!(!super::share().touch_dragging);
 
         let drags = std::mem::take(&mut super::share().drags);
+        assert!(super::share().touch_taken.contains(&(slot, 7)), "the dragged object took the finger's gestures");
         assert_eq!(
             drags,
             vec![
@@ -10300,6 +10369,9 @@ mod image_waiter_tests {
         let _ = gui.input_touches(&ctx, view, &[(8, 2, Pos2::new(150.0, 150.0))]);
         let tap_drags = std::mem::take(&mut super::share().drags);
         assert_eq!(tap_drags, vec![(slot, 0, 150.0, 150.0), (slot, 2, 150.0, 150.0)]);
+        // (so the recogniser's Tap reaches it as GuiObject.TouchTap: runtime_ext.rs
+        // `gestures_reach_the_gui_object_under_the_finger`)
+        assert!(!super::share().touch_taken.contains(&(slot, 8)), "a still finger's gestures stay the object's");
         assert!(
             gui.events
                 .iter()
@@ -10311,10 +10383,6 @@ mod image_waiter_tests {
                 .iter()
                 .any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == slot)),
             "stationary tap on a Draggable GuiButton must fire Activated"
-        );
-        assert!(
-            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "TouchTap", _) if *r == slot)),
-            "stationary touch tap must still fire GuiObject.TouchTap"
         );
     }
 
@@ -10769,6 +10837,136 @@ mod image_waiter_tests {
             core: false,
             surface: false,
         }
+    }
+
+    /// What one navigation step selects in a game with two buttons, `a` above
+    /// `b`: `Some(name)`, or None when it changes nothing. `selected`: `a` is
+    /// the SelectedObject. `off`: this GuiService property is false.
+    fn navigated(off: Option<&str>, selected: bool, dir: bool, toggle: bool) -> Option<&'static str> {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let a = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("a"));
+        let b = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("b"));
+        doc.set_prop_live(a, rbx_dom_weak::ustr("NextSelectionDown"), Variant::Ref(b));
+        if selected {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr("SelectedObject"), Variant::Ref(a));
+        }
+        if let Some(name) = off {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr(name), Variant::Bool(false));
+        }
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let mut gui = Gui::default();
+        gui.hits.push(make_button_hit(a, Pos2::new(0.0, 0.0), Pos2::new(50.0, 20.0)));
+        gui.hits.push(make_button_hit(b, Pos2::new(0.0, 30.0), Pos2::new(50.0, 50.0)));
+        gui.navigate_gamepad(&doc, dir.then_some((0.0, 1.0, "NextSelectionDown")), false, false, toggle);
+        gui.events.iter().find_map(|e| match e {
+            GuiEvent::Select(Some(r)) => Some(if *r == a { "a" } else { "b" }),
+            GuiEvent::Select(None) => Some("nothing"),
+            _ => None,
+        })
+    }
+
+    /// GuiService.GuiNavigationEnabled off: neither the D-pad nor the Select
+    /// button moves the selection into or through the game's GUI.
+    #[test]
+    fn gui_navigation_enabled_stops_the_default_navigation() {
+        let off = Some("GuiNavigationEnabled");
+        assert_eq!(navigated(None, true, true, false), Some("b"), "the D-pad moves on");
+        assert_eq!(navigated(None, false, false, true), Some("a"), "Select starts it");
+        assert_eq!(navigated(off, true, true, false), None);
+        assert_eq!(navigated(off, false, false, true), None);
+        // What a script selected can still be left.
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "GuiNavigationEnabled"), Some(Variant::Bool(true)));
+    }
+
+    /// The Select button starts at the lowest SelectionOrder, and at the
+    /// first object of equal ones.
+    #[test]
+    fn selection_order_decides_where_navigation_starts() {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let [a, b, c] = ["a", "b", "c"].map(|n| doc.insert(pg, InstanceBuilder::new("TextButton").with_name(n)));
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let start = |doc: &Document| {
+            let mut gui = Gui::default();
+            for (i, r) in [a, b, c].into_iter().enumerate() {
+                let y = i as f32 * 30.0;
+                gui.hits.push(make_button_hit(r, Pos2::new(0.0, y), Pos2::new(50.0, y + 20.0)));
+            }
+            gui.navigate_gamepad(doc, None, false, false, true);
+            gui.events.iter().find_map(|e| match e {
+                GuiEvent::Select(r) => *r,
+                _ => None,
+            })
+        };
+        assert_eq!(start(&doc), Some(a), "all 0: the first");
+        for r in [b, c] {
+            doc.set_prop_live(r, rbx_dom_weak::ustr("SelectionOrder"), Variant::Int32(-1));
+        }
+        assert_eq!(start(&doc), Some(b), "the lowest, the first of two");
+    }
+
+    /// GuiService:Select picks the lowest SelectionOrder below its argument,
+    /// and the top-left object of equal ones.
+    #[test]
+    fn gui_service_select_follows_selection_order() {
+        use crate::runtime::{RunMode, Runtime, World};
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let me = d.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let pg = d.insert(me, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let screen = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Screen"));
+        for (n, y) in [("Low", 60), ("Top", 0), ("Middle", 30)] {
+            let at = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+            let button = InstanceBuilder::new("TextButton").with_name(n);
+            d.insert(screen, button.with_property("Position", at(0, y)).with_property("Size", at(50, 20)));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = crate::runtime::Side::Client; // (a server's GUIs have no size)
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let picked = |code: &str| -> String {
+            let select = r#"
+                local gui, screen = game:GetService("GuiService"), game:GetService("Players").Me.PlayerGui.Screen
+                gui.SelectedObject = nil
+                gui:Select(screen)
+                return gui.SelectedObject.Name
+            "#;
+            rt.lua.load(format!("do local screen = game:GetService('Players').Me.PlayerGui.Screen {code} end {select}")).eval().unwrap()
+        };
+        assert_eq!(picked(""), "Top");
+        assert_eq!(picked("screen.Low.SelectionOrder = -1"), "Low");
+        assert_eq!(picked("screen.Middle.SelectionOrder = -1"), "Middle", "the upper of two equal ones");
+    }
+
+    /// GuiService.AutoSelectGuiEnabled off: the Select button selects nothing
+    /// by itself, but navigation goes on from what a script selected.
+    #[test]
+    fn auto_select_gui_enabled_stops_only_the_first_selection() {
+        let off = Some("AutoSelectGuiEnabled");
+        assert_eq!(navigated(off, false, false, true), None);
+        assert_eq!(navigated(off, true, true, false), Some("b"));
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "AutoSelectGuiEnabled"), Some(Variant::Bool(true)));
     }
 
     /// A button on a SurfaceGui takes a click but not mouse movement; one on a
@@ -11532,6 +11730,7 @@ mod image_waiter_tests {
             "cancelling child button press must emit Cancel InputEnded without corrupting touch to End: {:?}",
             gui.events
         );
+        assert!(super::share().touch_taken.contains(&(sf, 10_000)), "the scroller took the finger's gestures");
         gui.events.clear();
 
         // Frame 3: Continue dragging up 40px then release.

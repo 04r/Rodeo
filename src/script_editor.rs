@@ -13,7 +13,7 @@ use crate::addons::host::EditorCursorStyle;
 use crate::app::Editor;
 
 pub mod analysis;
-mod autocomplete;
+pub(crate) mod autocomplete;
 pub mod code_assist;
 pub mod color_swatches;
 pub mod decor;
@@ -1970,6 +1970,10 @@ pub struct ScriptBuf {
     last_content_size: egui::Vec2,
     last_code_height: f32,
     pending_scroll_y: Option<f32>,
+    /// Accrued log-zoom from Ctrl+scroll / pinch, in font points pending:
+    /// egui spreads one wheel notch over ~10 smoothed frames, so stepping
+    /// per frame by sign alone zoomed ~10pt per notch.
+    font_zoom_accum: f64,
     touch_select_scroll: TouchSelectScrollState,
     cached_galley: Option<(u64, Arc<egui::Galley>)>,
     cached_gutter: Option<(u64, Arc<egui::Galley>)>,
@@ -2387,6 +2391,7 @@ impl Editor {
             last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            font_zoom_accum: 0.0,
             touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
@@ -2925,6 +2930,7 @@ impl Editor {
             last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            font_zoom_accum: 0.0,
             touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
@@ -4014,8 +4020,16 @@ impl Editor {
         if pointer_in_code && !(touch_editor && self.mobile_ui.script_touch_select) {
             let z = ui.input(|i| i.zoom_delta());
             if (z - 1.0).abs() > 1e-3 {
-                let steps = if z > 1.0 { 1.0 } else { -1.0 };
-                crate::studio_settings::adjust_script_font_pt(steps);
+                // Accumulate log-zoom across egui's smoothed frames and
+                // step 1pt per 0.2 accrued (≈ one wheel notch: 40pt line
+                // delta at egui's 1/200 scroll_zoom_speed). Pinch gestures
+                // arrive as continuous zoom_delta and accrue the same way.
+                buf.font_zoom_accum += (z as f64).ln();
+                let steps = (buf.font_zoom_accum / 0.2).trunc();
+                if steps != 0.0 {
+                    buf.font_zoom_accum -= steps * 0.2;
+                    crate::studio_settings::adjust_script_font_pt(steps);
+                }
             }
         }
         if focused {
@@ -4152,7 +4166,6 @@ impl Editor {
                     let caret_line = Some(buf.last_cursor.0);
                     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
                     let atlas_gen = ui.ctx().fonts(|f| f.font_atlas_generation());
-                    let font_pack_rev = rustudio_engine::ti::font_pack_rev();
                     let gutter_key = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4161,7 +4174,6 @@ impl Editor {
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
                         atlas_gen.hash(&mut h);
-                        font_pack_rev.hash(&mut h);
                         script_theme.gutter_fg.to_array().hash(&mut h);
                         script_theme.gutter_active_fg.to_array().hash(&mut h);
                         script_theme.error.to_array().hash(&mut h);
@@ -4271,7 +4283,6 @@ impl Editor {
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
                         atlas_gen.hash(&mut h);
-                        font_pack_rev.hash(&mut h);
                         swatch_slot_w.to_bits().hash(&mut h);
                         script_theme.background.to_array().hash(&mut h);
                         let mut palette = script_theme;
@@ -7959,7 +7970,8 @@ mod tests {
             .map(|(k, g)| (*k, Arc::clone(g)))
             .expect("cached_gutter populated");
 
-        // Second unchanged frame reuses both cached galleys.
+        // Installing fonts in another context must not invalidate this atlas.
+        rustudio_engine::ti::install(&egui::Context::default());
         draw_frame(&mut app);
         let (galley_k2, galley_2) = app
             .ed
