@@ -4153,9 +4153,7 @@ impl Editor {
     /// `application/x-roblox-studio` was published to the OS clipboard so we
     /// don't overwrite the binary selection with plain text.
     pub fn note_os_clipboard(&self, ctx: &egui::Context) {
-        if self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
-            && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)
-        {
+        if self.terrain_region_owns_edit() {
             if self.terrain_ed.clipboard.is_some() && self.harness.selftest.is_none() {
                 ctx.copy_text("rustudio: terrain region copied".to_string());
             }
@@ -4180,8 +4178,7 @@ impl Editor {
 
     fn run_action_here(&mut self, a: &str) {
         // A Terrain Editor Region tool has Copy, Cut, Paste, Duplicate and Delete.
-        if self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
-            && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)
+        if self.terrain_region_owns_edit()
             && matches!(a, "copy" | "cut" | "paste" | "duplicate" | "delete")
             && self.terrain_region_action(a)
         {
