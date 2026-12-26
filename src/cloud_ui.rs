@@ -276,6 +276,15 @@ impl Conflict {
     }
 }
 
+/// What the person answered when quitting would cut an upload off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitHold {
+    Asking,
+    Waiting,
+    /// Quit anyway.
+    LetGo,
+}
+
 #[derive(Clone)]
 struct SaveJob {
     document: u64,
@@ -537,6 +546,8 @@ pub struct CloudUi {
     /// The place whose last upload got no answer.
     unconfirmed_place: Option<u64>,
     save_pending: bool,
+    /// Quitting waits for the upload under way.
+    quit_hold: Option<QuitHold>,
     upload_mode: Option<(u64, VersionType)>,
     upload_result: Option<Result<Option<u64>, String>>,
     pub save_error: Option<String>,
@@ -978,6 +989,7 @@ impl CloudUi {
             conflict_from_dialog: false,
             unconfirmed_place: None,
             save_pending: false,
+            quit_hold: None,
             upload_mode: None,
             upload_result: None,
             save_error: None,
@@ -5668,6 +5680,7 @@ impl Editor {
         self.copy_save_modal(ctx);
         self.tc_confirm_modal(ctx);
         self.save_error_modal(ctx);
+        self.quit_modal(ctx);
         self.join_modal(ctx);
         self.live_connection_banner_ui(ctx);
         self.cloud.toasts.ui(ctx);
@@ -6124,6 +6137,99 @@ impl Editor {
         if save_as {
             self.save_as();
         }
+    }
+
+    /// Whether quitting must wait: a save or a publish to Roblox is running,
+    /// and the end of the app would cut it off without a word. Called by File >
+    /// Exit and by the window's close button. A second request goes through.
+    ///
+    /// What Studio shows here is an estimate, not an observation.
+    pub(crate) fn hold_quit_for_upload(&mut self) -> bool {
+        if !self.cloud_upload_pending() || self.cloud.quit_hold.is_some() {
+            return false;
+        }
+        self.cloud.quit_hold = Some(QuitHold::Asking);
+        true
+    }
+
+    fn quit_modal(&mut self, ctx: &egui::Context) {
+        // Unsaved edits are asked about first (`confirm_discard`); that answer
+        // comes back through File > Exit's path.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.confirm_discard.is_none()
+            && self.harness.selftest.is_none()
+            && self.harness.run.screenshot.is_none()
+            && self.harness.run.bench.is_none()
+            && self.harness.ui_shots.is_none()
+            && self.hold_quit_for_upload()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let Some(hold) = self.cloud.quit_hold else { return };
+        if !self.cloud_upload_pending() {
+            self.cloud.quit_hold = None;
+            // After "Quit anyway", or with "Discard unsaved changes?" open, that
+            // dialog's answer decides: its Cancel means staying.
+            if hold != QuitHold::LetGo && self.confirm_discard.is_none() && self.upload_went_through() {
+                // Edits made meanwhile are still asked about.
+                self.request(PendingAction::Quit);
+            }
+            return;
+        }
+        if hold == QuitHold::LetGo {
+            if self.confirm_discard.is_none() && self.confirm_saving.is_none() {
+                // Cancelled: the next request to quit is held again.
+                self.cloud.quit_hold = None;
+            }
+            return;
+        }
+        let name = self.game.doc.cloud.as_ref().map(|o| o.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| self.game.doc.title.clone());
+        let (mut quit, mut wait, mut stay) = (false, false, false);
+        egui::Modal::new(egui::Id::new("cloud_quit")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(RichText::new("Still sending to Roblox").strong());
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if hold == QuitHold::Waiting {
+                    format!("rustudio quits when {name} is on Roblox.")
+                } else {
+                    format!("{name} is being sent to Roblox. Quitting now can cut it off.")
+                });
+            });
+            ui.horizontal(|ui| {
+                if hold == QuitHold::Asking {
+                    wait = ui.button("Wait").on_hover_text("Quits by itself once it is done").clicked();
+                } else {
+                    stay = ui.button("Don't quit").clicked();
+                }
+                quit = ui.button("Quit anyway").clicked();
+            });
+        });
+        if quit {
+            self.quit_despite_upload();
+        } else if wait {
+            self.cloud.quit_hold = Some(QuitHold::Waiting);
+        } else if stay {
+            self.cloud.quit_hold = None;
+        }
+    }
+
+    /// Quits as after a failed upload: the place keeps its unsaved mark, so
+    /// unsaved edits are asked about and the recovery copy stays until then.
+    fn quit_despite_upload(&mut self) {
+        self.cloud.quit_hold = Some(QuitHold::LetGo);
+        self.request(PendingAction::Quit);
+    }
+
+    /// Whether the upload that just ended succeeded. A failure is on screen as
+    /// an error, a conflict or a toast.
+    fn upload_went_through(&self) -> bool {
+        self.cloud.save_error.is_none()
+            && self.cloud.conflict.is_none()
+            && !matches!(self.cloud.upload_result, Some(Err(_)))
+            && !self.cloud.toasts.active().iter().any(|t| t.kind == crate::publish_toast::PublishToastKind::Failed)
     }
 
     /// File > Experience Settings: Studio's full Game Settings dialog (`src/game_settings_ui.rs`).
@@ -7493,6 +7599,11 @@ mod upload_tests {
             }
         }
 
+        fn quit_modal(&mut self) {
+            let ctx = self.ctx.clone();
+            ctx.run_ui(Default::default(), |ui| self.app.ed.quit_modal(ui.ctx())).textures_delta.clear();
+        }
+
         fn toast(&self, kind: PublishToastKind) -> bool {
             self.app.ed.cloud.toasts.active().iter().any(|t| t.kind == kind)
         }
@@ -7569,6 +7680,110 @@ mod upload_tests {
         unknown.publish();
         unknown.finish();
         assert!(!unknown.app.ed.cloud.conflict.unwrap().text().1.contains("version 0"));
+    }
+
+    #[test]
+    fn quitting_waits_for_a_publish_and_a_failed_one_keeps_the_app_open() {
+        for succeeds in [true, false] {
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let hold = gate.clone();
+            let mut b = bench(7, move |_| {
+                hold.wait();
+                if succeeds { published(8) } else { MockReply::json(403, "{}") }
+            });
+            assert!(!b.app.ed.hold_quit_for_upload(), "nothing is being sent yet");
+            b.publish();
+            // File > Exit: without the hold this ends the process here.
+            b.app.ed.start.visible = true;
+            b.app.ed.request(PendingAction::Quit);
+            assert_eq!(b.app.ed.cloud.quit_hold, Some(QuitHold::Asking));
+            assert!(!b.app.ed.hold_quit_for_upload(), "a second request to quit goes through");
+            b.app.ed.start.visible = false;
+            gate.wait();
+            b.finish();
+            assert_eq!(b.app.ed.upload_went_through(), succeeds);
+            if succeeds {
+                b.edit("Meanwhile");
+            }
+            b.quit_modal();
+            assert_eq!(b.app.ed.cloud.quit_hold, None);
+            // Goes on to quit only after a success, and asks about new edits.
+            assert_eq!(b.app.ed.confirm_discard.is_some(), succeeds);
+        }
+    }
+
+    #[test]
+    fn quitting_despite_an_upload_still_asks_about_unsaved_edits() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let hold = gate.clone();
+        let mut b = bench(7, move |_| {
+            hold.wait();
+            published(8)
+        });
+        b.publish();
+        b.app.ed.start.visible = false;
+        assert!(b.app.ed.hold_quit_for_upload());
+        b.app.ed.quit_despite_upload();
+        assert!(b.app.ed.game.doc.dirty());
+        assert!(matches!(b.app.ed.confirm_discard, Some(PendingAction::Quit)));
+        b.quit_modal();
+        assert!(!b.app.ed.hold_quit_for_upload(), "the answer to it quits");
+        gate.wait();
+        b.finish();
+    }
+
+    #[test]
+    fn cancelling_after_quit_anyway_keeps_the_app_open() {
+        // The upload ends before the dialog is cancelled, or after.
+        for cancel_first in [true, false] {
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let hold = gate.clone();
+            let mut b = bench(7, move |_| {
+                hold.wait();
+                published(8)
+            });
+            b.publish();
+            b.app.ed.start.visible = false;
+            assert!(b.app.ed.hold_quit_for_upload());
+            b.app.ed.quit_despite_upload();
+            b.quit_modal();
+            if cancel_first {
+                b.app.ed.confirm_discard = None;
+                b.quit_modal();
+                assert!(b.app.ed.hold_quit_for_upload(), "a later request to quit is held again");
+                b.app.ed.quit_despite_upload();
+                // Cancelled in the frame where the upload ends.
+                b.app.ed.confirm_discard = None;
+            }
+            gate.wait();
+            b.finish();
+            assert!(b.app.ed.upload_went_through());
+            // With an unsaved edit, a request to quit asks instead of ending the process.
+            b.edit("Meanwhile");
+            b.quit_modal();
+            assert_eq!(b.app.ed.confirm_discard.is_some(), !cancel_first, "cancelling means staying");
+            assert_eq!(b.app.ed.cloud.quit_hold, None);
+        }
+    }
+
+    #[test]
+    fn an_upload_that_ends_does_not_answer_the_discard_dialog() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let hold = gate.clone();
+        let mut b = bench(7, move |_| {
+            hold.wait();
+            published(8)
+        });
+        b.publish();
+        b.app.ed.start.visible = false;
+        assert!(b.app.ed.hold_quit_for_upload());
+        // Another action's question: a request to quit would replace it.
+        b.app.ed.confirm_discard = Some(PendingAction::New);
+        gate.wait();
+        b.finish();
+        b.edit("Meanwhile");
+        b.quit_modal();
+        assert!(matches!(b.app.ed.confirm_discard, Some(PendingAction::New)));
     }
 
     #[test]
