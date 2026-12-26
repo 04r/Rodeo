@@ -792,9 +792,33 @@ impl CloudApi {
             Some(v) => format!("{}/v2/assetId/{place_id}/version/{v}", self.ep.assetdelivery),
             None => format!("{}/v2/assetId/{place_id}", self.ep.assetdelivery),
         };
-        let (status, header, text) = self.session.get_with_header(&url, "roblox-assetversionnumber")?;
-        let v = json(&text)
-            .ok_or_else(|| Error(format!("place {place_id}: asset delivery answered HTTP {status}")))?;
+        let refused = |status: u16, v: &Value| {
+            let code = v.pointer("/errors/0/code").and_then(Value::as_u64);
+            status == 401 || code == Some(401) || error_message(&v.to_string()).is_some_and(|m| m.contains("Authentication required"))
+        };
+        let mut renewed = false;
+        let (status, header, v) = loop {
+            let (status, header, text) = self.session.get_with_header(&url, "roblox-assetversionnumber")?;
+            let v = json(&text).unwrap_or_default();
+            // Asset delivery refuses an outdated session before the other
+            // hosts do (see `Session::download_asset_typed`): ask for the next
+            // cookie once.
+            if !renewed && refused(status, &v) {
+                renewed = true;
+                if self.session.refresh_cookie_at(&format!("{}/v1/users/authenticated", self.ep.users)).unwrap_or(false) {
+                    continue;
+                }
+            }
+            break (status, header, v);
+        };
+        if refused(status, &v) {
+            return Err(Error(format!(
+                "Roblox no longer accepts this sign-in, so place {place_id} can't be reached. Sign in again, then retry."
+            )));
+        }
+        if v.is_null() {
+            return Err(Error(format!("place {place_id}: asset delivery answered HTTP {status}")));
+        }
         let Some(location) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
             let why = v
                 .pointer("/errors/0/message")
@@ -802,7 +826,7 @@ impl CloudApi {
                 .unwrap_or("no download location");
             let code = v.pointer("/errors/0/code").and_then(|c| c.as_u64()).unwrap_or(status as u64);
             let hint = match code {
-                401 | 403 | 409 => ": only the owner, the group's editors and collaborators can open a place that isn't uncopylocked",
+                403 | 409 => ": only the owner, the group's editors and collaborators can open a place that isn't uncopylocked",
                 404 => ": no such place or version",
                 _ => "",
             };
@@ -2290,6 +2314,47 @@ mod tests {
 
         let out = a.save_place(&origin(72), b"<roblox!y", false, VersionType::Published, true).unwrap();
         assert_eq!(out, SaveOutcome::Saved { version: 74 });
+    }
+
+    #[test]
+    fn an_expired_session_asks_to_sign_in_and_does_not_blame_the_owner() {
+        for (status, body) in [
+            (200, r#"{"errors":[{"code":401,"message":"Authentication required to access Asset.","customErrorCode":11}]}"#),
+            (401, r#"{"errors":[{"code":0,"message":"Authentication required to access Asset."}]}"#),
+            (401, ""),
+        ] {
+            let server = MockServer::start(Arc::new(move |_| MockReply::json(status, body))).unwrap();
+            let error = api(&server, None)
+                .save_place(&origin(71), b"<roblox!x", false, VersionType::Published, false)
+                .unwrap_err();
+            assert!(error.0.contains("Sign in again"), "{error}");
+            assert!(!error.0.contains("only the owner"), "{error}");
+            assert!(server.requests().iter().all(|r| r.method == "GET"), "nothing is uploaded");
+        }
+    }
+
+    #[test]
+    fn a_stale_cookie_is_renewed_before_a_publish_gives_up() {
+        let held: Arc<Mutex<Option<Session>>> = Arc::default();
+        let copy = held.clone();
+        let server = MockServer::start(Arc::new(move |r| {
+            if r.path == "/users/v1/users/authenticated" {
+                // Only Roblox's own https origin may rotate a cookie: the mock
+                // stands in for its `Set-Cookie`.
+                let session = copy.lock().unwrap();
+                session.as_ref().unwrap().apply_rotated_cookie(Cookie::new("renewed").unwrap());
+                return MockReply::json(200, r#"{"id":1,"name":"tester","displayName":"tester"}"#);
+            }
+            if r.header("cookie") == Some(".ROBLOSECURITY=renewed") {
+                return MockReply::json(200, r#"{"locations":[{"location":"https://x.rbxcdn.com/a"}]}"#)
+                    .with_header("roblox-assetversionnumber", "71");
+            }
+            MockReply::json(200, r#"{"errors":[{"code":401,"message":"Authentication required to access Asset."}]}"#)
+        }))
+        .unwrap();
+        let a = api(&server, None);
+        *held.lock().unwrap() = Some(a.session.downloader());
+        assert_eq!(a.latest_version(95206881).unwrap(), 71);
     }
 
     #[test]

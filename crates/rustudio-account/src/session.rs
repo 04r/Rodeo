@@ -939,7 +939,7 @@ impl Session {
         self.apply_rotated_cookie(new);
     }
 
-    fn apply_rotated_cookie(&self, new: Cookie) {
+    pub(crate) fn apply_rotated_cookie(&self, new: Cookie) {
         // Hold this through persistence: a later downloader rotation must not
         // reach storage before this generation and then be overwritten by it.
         let mut held = self.cookie.lock().unwrap_or_else(|e| e.into_inner());
@@ -1374,8 +1374,14 @@ impl Session {
     /// a session that has not talked to a rotating endpoint since the value
     /// went stale.
     pub fn refresh_cookie(&self) -> Result<bool> {
+        self.refresh_cookie_at(AUTHENTICATED_URL)
+    }
+
+    /// [`Session::refresh_cookie`] through the hosts of [`crate::Endpoints`]
+    /// (a mock server in tests).
+    pub(crate) fn refresh_cookie_at(&self, identity_url: &str) -> Result<bool> {
         let before = self.held();
-        let (status, _) = self.get(AUTHENTICATED_URL)?;
+        let (status, _) = self.get(identity_url)?;
         Ok(status == 200 && self.held().0 != before.0)
     }
 

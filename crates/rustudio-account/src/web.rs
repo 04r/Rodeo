@@ -2589,6 +2589,11 @@ pub mod cloud {
                     .pointer("/errors/0/message")
                     .and_then(|m| m.as_str())
                     .unwrap_or("no download location");
+                if r.status == 401 || why.contains("Authentication required") {
+                    return Err(Error(format!(
+                        "Roblox no longer accepts this sign-in, so place {place_id} can't be reached. Sign in again, then retry."
+                    )));
+                }
                 return Err(Error(format!(
                     "Roblox won't give this account place {place_id} ({why})"
                 )));
