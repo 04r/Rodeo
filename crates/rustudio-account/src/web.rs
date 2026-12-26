@@ -2847,6 +2847,9 @@ pub mod cloud {
                     .session
                     .send_csrf_async(method, &url, &content_type, &body)
                     .await?;
+                // A server error may follow a creation that went through: only a
+                // new version of an existing asset is sent again.
+                let retry = retry && req.asset_id.is_some();
                 if ((retry && web_http::is_transient_status(status)) || status == 429) && attempt < 4 {
                     web_http::sleep_ms(500 * (1u32 << attempt)).await;
                     continue;

@@ -1408,6 +1408,10 @@ fn upload_asset_inner_with_params(
     if req.bytes.is_empty() {
         return Err(Error::new("Asset upload: file is empty"));
     }
+    // 502, 503 and 504 may follow a creation that went through: sending it
+    // again made up to five copies of the asset. A new version of an existing
+    // asset only repeats itself.
+    let retry = retry && req.asset_id.is_some();
     let mut creation_context = serde_json::Map::new();
     let (method, url, request) = if let Some(target_id) = req.asset_id {
         if let Some(price) = req.expected_price {
@@ -2922,15 +2926,35 @@ mod tests {
     }
 
     #[test]
-    fn upload_asset_retries_on_429_and_503() {
+    fn a_creation_is_never_sent_twice_after_a_server_error() {
+        for status in [500, 502, 503, 504] {
+            let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = sends.clone();
+            let server = MockServer::start(Arc::new(move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MockReply::json(status, r#"{"message":"upstream"}"#)
+            }))
+            .unwrap();
+            let error = api(&server, None)
+                .upload_asset("Decal", "Leaf", "", None, "leaf.png", "image/png", b"1234")
+                .unwrap_err();
+            assert!(error.0.contains(&format!("HTTP {status}")), "{error}");
+            assert_eq!(sends.load(std::sync::atomic::Ordering::Relaxed), 1, "HTTP {status} may follow a creation");
+        }
+    }
+
+    /// A rate limit refuses a creation before it happens; a new version of an
+    /// existing asset can be sent again after any passing error.
+    #[test]
+    fn upload_asset_retries_a_creation_on_429_and_an_update_on_503() {
         let posts = std::sync::atomic::AtomicUsize::new(0);
         let polls = std::sync::atomic::AtomicUsize::new(0);
         let server = MockServer::start(Arc::new(move |r| {
             match (r.method.as_str(), r.path.as_str()) {
-                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                ("POST", "/apis/assets/user-auth/v1/assets") | ("PATCH", "/apis/assets/user-auth/v1/assets/777123") => {
                     match posts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
-                        0 => MockReply::json(429, r#"{"message":"Too Many Requests"}"#),
-                        1 => MockReply::json(503, r#"{"message":"Service Unavailable"}"#),
+                        0 | 1 => MockReply::json(429, r#"{"message":"Too Many Requests"}"#),
+                        3 => MockReply::json(503, r#"{"message":"Service Unavailable"}"#),
                         _ => MockReply::json(202, r#"{"path":"operations/op-retry-1"}"#),
                     }
                 }
@@ -2949,22 +2973,26 @@ mod tests {
         }))
         .unwrap();
         let a = api(&server, None);
-        let out = a
-            .upload_asset_ex(&AssetUploadRequest {
-                asset_type: "Decal",
-                display_name: "Retry Test",
-                description: "",
-                group_id: None,
-                asset_id: None,
-                expected_price: None,
-                filename: "retry.png",
-                mime: "image/png",
-                bytes: b"\x89PNG\r\n\x1a\n1234",
-                resolve_image_id: false,
-            })
-            .unwrap();
-        assert_eq!(out.asset_id, 777123);
-        assert_eq!(server.requests().len(), 5);
+        // Two rate limits, the creation, two polls; then one server error, the
+        // new version, one poll.
+        for (asset_id, sent) in [(None, 5), (Some(777123), 8)] {
+            let out = a
+                .upload_asset_ex(&AssetUploadRequest {
+                    asset_type: "Decal",
+                    display_name: "Retry Test",
+                    description: "",
+                    group_id: None,
+                    asset_id,
+                    expected_price: None,
+                    filename: "retry.png",
+                    mime: "image/png",
+                    bytes: b"\x89PNG\r\n\x1a\n1234",
+                    resolve_image_id: false,
+                })
+                .unwrap();
+            assert_eq!(out.asset_id, 777123);
+            assert_eq!(server.requests().len(), sent);
+        }
     }
 
     #[test]
