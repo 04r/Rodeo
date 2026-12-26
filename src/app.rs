@@ -2022,6 +2022,7 @@ impl Editor {
             } else if self.game.doc.id == st.doc_id {
                 let n = st.reconcile(&mut self.game.doc);
                 if n > 0 {
+                    self.script_tabs_follow_files();
                     st.sourcemap_dirty = true;
                     let mut names: Vec<String> = changed
                         .iter()
@@ -2036,6 +2037,7 @@ impl Editor {
         if !playing && st.reapply_after_play && self.game.doc.id == st.doc_id {
             st.reapply_after_play = false;
             let n = st.reconcile(&mut self.game.doc);
+            self.script_tabs_follow_files();
             self.info(format!("Project: {n} instance(s) updated from files changed during Play"));
         }
         if !st.log.is_empty() {
