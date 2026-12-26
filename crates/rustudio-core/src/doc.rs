@@ -877,8 +877,94 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                 }
             }
         }
+        add_studio_defaults(&mut cloned);
         cloned
     })
+}
+
+/// Gives each class the defaults [`studio_default`] measured in Studio, over
+/// the reflection database's. A binary file has a value for every instance of
+/// a class or for none, so a save fills this one in for the instances that
+/// don't have the property; it has to be the value the editor shows for them.
+fn add_studio_defaults(db: &mut rbx_reflection::ReflectionDatabase<'static>) {
+    use rbx_dom_weak::types::Enum;
+    use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+    let mut found: Vec<(&'static str, &'static str, Variant)> = Vec::new();
+    for (class, desc) in &db.classes {
+        let class = ustr(class).as_str();
+        let mut seen = std::collections::HashSet::new();
+        for holder in db.superclasses_iter(desc) {
+            for (name, prop) in &holder.properties {
+                let name = ustr(name).as_str();
+                let PropertyKind::Canonical { serialization } = &prop.kind else { continue };
+                let saved = match serialization {
+                    PropertySerialization::Serializes => prop,
+                    PropertySerialization::SerializesAs(alt) => match holder.properties.get(alt) {
+                        Some(alt) => alt,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                seen.insert(name);
+                let current = db.find_default_property(desc, name);
+                let ty = current.map_or(saved.data_type.ty(), |v| v.ty());
+                let value = studio_default(class, name).filter(|v| v.ty() == ty).or_else(|| match &saved.data_type {
+                    DataType::Enum(e) if current.is_none() => {
+                        let first = db.enums.get(e)?.items.values().min()?;
+                        Some(Variant::Enum(Enum::from_u32(*first)))
+                    }
+                    _ => None,
+                });
+                if let Some(value) = value.filter(|v| current != Some(v)) {
+                    found.push((class, name, value));
+                }
+            }
+        }
+        found.extend(newer_defaults(class).into_iter().filter(|(name, _)| !seen.contains(name)).map(|(name, v)| (class, name, v)));
+    }
+    for (class, name, value) in found {
+        if let Some(c) = db.classes.get_mut(class) {
+            c.default_properties.insert(name, value);
+        }
+    }
+    // Classes newer than the database: only their defaults, so that they are
+    // still read and written as unknown ones.
+    for name in crate::api::get().into_iter().flat_map(|a| a.classes.keys()) {
+        if !db.classes.contains_key(name.as_str()) && is_creatable_class(name) {
+            let mut class = rbx_reflection::ClassDescriptor::new(ustr(name).as_str());
+            class.default_properties.extend(newer_defaults(name));
+            db.classes.insert(class.name, class);
+        }
+    }
+}
+
+/// The defaults of the saved properties of `class` that the reflection
+/// database doesn't have, from the API dump. The dump names the properties but
+/// gives no values. For an enum without a measured one its first item stands
+/// in (an estimate): rbx_binary would write 4294967295, which is no item.
+fn newer_defaults(class: &str) -> Vec<(&'static str, Variant)> {
+    let Some(api) = crate::api::get() else { return Vec::new() };
+    let known = |member: &str| {
+        db().classes.get(class).is_some_and(|c| db().superclasses_iter(c).any(|c| c.properties.contains_key(member)))
+    };
+    let mut found = Vec::new();
+    let mut cur = Some(class);
+    while let Some(declared) = cur.and_then(|c| api.classes.get(c)) {
+        for (member, m) in &declared.members {
+            if m.kind != crate::api::Kind::Property || !m.can_save || known(member) {
+                continue;
+            }
+            let value = studio_default(class, member).or_else(|| {
+                let (category, ty) = m.value_type.as_ref()?;
+                let items = api.enums.get(ty).filter(|_| category == "Enum")?;
+                let first = items.iter().map(|(_, v)| *v).min()?;
+                Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(first)))
+            });
+            found.extend(value.map(|v| (ustr(member).as_str(), v)));
+        }
+        cur = declared.superclass.as_deref();
+    }
+    found
 }
 
 /// Returns an `rbx_binary::Serializer` configured with [`serialize_db`].
