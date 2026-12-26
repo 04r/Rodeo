@@ -246,6 +246,34 @@ pub struct Conflict {
     pub opened: u64,
     pub server: u64,
     pub vt: VersionType,
+    /// The last upload to this place got no answer: the newer version is
+    /// probably this person's own.
+    pub maybe_ours: bool,
+}
+
+impl Conflict {
+    fn text(&self) -> (&'static str, String) {
+        let Conflict { opened, server, .. } = self;
+        if *server == 0 {
+            return (
+                "Roblox didn't say which version of this place it has",
+                format!("You opened version {opened}. If someone saved since, saving now replaces their changes with yours."),
+            );
+        }
+        if self.maybe_ours {
+            return (
+                "Your last upload may have gone through",
+                format!(
+                    "Roblox didn't confirm it, and this place went from version {opened} to {server} since. That version is probably yours. \
+                     Overwrite saves the place as it is here now; if someone else saved in between, it replaces their changes."
+                ),
+            );
+        }
+        (
+            "Someone saved this place since you opened it",
+            format!("You opened version {opened}; Roblox now has version {server}. Saving now replaces their changes with yours."),
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -506,6 +534,8 @@ pub struct CloudUi {
     pub status: Option<(u64, TeamCreateStatus)>,
     pub conflict: Option<Conflict>,
     conflict_from_dialog: bool,
+    /// The place whose last upload got no answer.
+    unconfirmed_place: Option<u64>,
     save_pending: bool,
     upload_mode: Option<(u64, VersionType)>,
     upload_result: Option<Result<Option<u64>, String>>,
@@ -946,6 +976,7 @@ impl CloudUi {
             status: None,
             conflict: None,
             conflict_from_dialog: false,
+            unconfirmed_place: None,
             save_pending: false,
             upload_mode: None,
             upload_result: None,
@@ -5528,6 +5559,7 @@ impl Editor {
         match result {
             Ok(SaveOutcome::Saved { version }) => {
                 self.cloud.last_saved = Some((version, job.vt));
+                self.cloud.unconfirmed_place = None;
                 let moved = current && job.relink && self.live_team_create_ids().is_none() && job.origin.is_some();
                 let still_editing = (job.is_save_as && !moved && !job.source_place_name.is_empty())
                     .then_some(job.source_place_name.as_str());
@@ -5568,7 +5600,8 @@ impl Editor {
                 let error = format!("Roblox has a newer version of place {} (opened {opened}, server {server})", job.place);
                 self.warn(error.clone());
                 if current {
-                    self.cloud.conflict = Some(Conflict { opened, server, vt: job.vt });
+                    let maybe_ours = self.cloud.unconfirmed_place == Some(job.place);
+                    self.cloud.conflict = Some(Conflict { opened, server, vt: job.vt, maybe_ours });
                     self.cloud.conflict_from_dialog = job.from_dialog;
                     if job.from_dialog && self.cloud_upload_mode().is_some() {
                         self.cloud.upload_result = Some(Err(error));
@@ -5578,6 +5611,9 @@ impl Editor {
                 }
             }
             Err(error) => {
+                if rustudio_account::cloud::is_unconfirmed(&error) {
+                    self.cloud.unconfirmed_place = Some(job.place);
+                }
                 let error = save_error_advice(error);
                 self.cloud.toasts.clear_publishing();
                 // MESSAGE_SYSTEM purple failure line, followed by the detailed error reason.
@@ -5981,11 +6017,9 @@ impl Editor {
         let mut pick: Option<u8> = None;
         egui::Modal::new(egui::Id::new("cloud_conflict")).show(ctx, |ui| {
             ui.set_max_width(440.0);
-            ui.label(RichText::new("Someone saved this place since you opened it").strong());
-            ui.label(format!(
-                "You opened version {}; Roblox now has version {}. Saving now replaces their changes with yours.",
-                c.opened, c.server
-            ));
+            let (title, text) = c.text();
+            ui.label(RichText::new(title).strong());
+            ui.label(text);
             if self.cloud.status.as_ref().is_some_and(|(_, s)| s.enabled == Some(true)) {
                 ui.label(
                     RichText::new("Team Create is on for this experience. Reopen the live session to merge current changes.")
@@ -5997,7 +6031,7 @@ impl Editor {
                 if ui.button("Overwrite").on_hover_text("Save your version on top of theirs").clicked() {
                     pick = Some(0);
                 }
-                if ui
+                if c.server != 0 && ui
                     .button(format!("Download version {}", c.server))
                     .on_hover_text("Open Roblox's newer version (your unsaved changes are discarded)")
                     .clicked()
@@ -7385,10 +7419,17 @@ mod upload_tests {
     /// A place opened from Roblox at version 7, with an edit to publish.
     /// `newest` is Roblox's version, `upload` answers the upload itself.
     fn bench(newest: u64, upload: impl Fn(&MockRequest) -> MockReply + Send + Sync + 'static) -> Bench {
+        bench_at(Arc::new(newest.into()), upload)
+    }
+
+    fn bench_at(
+        newest: Arc<std::sync::atomic::AtomicU64>,
+        upload: impl Fn(&MockRequest) -> MockReply + Send + Sync + 'static,
+    ) -> Bench {
         let server = MockServer::start(Arc::new(move |r: &MockRequest| {
             if r.path.starts_with("/assetdelivery/") {
                 return MockReply::json(200, r#"{"locations":[{"location":"http://127.0.0.1:9/none"}]}"#)
-                    .with_header("roblox-assetversionnumber", &newest.to_string());
+                    .with_header("roblox-assetversionnumber", &newest.load(std::sync::atomic::Ordering::SeqCst).to_string());
             }
             if r.method == "PATCH" && r.path.starts_with("/apis/assets/") {
                 return upload(r);
@@ -7463,7 +7504,12 @@ mod upload_tests {
 
     #[test]
     fn a_failed_publish_keeps_the_place_unsaved_and_says_why() {
-        for (status, body) in [(413, "<html>nginx</html>"), (401, "{}"), (504, "<html></html>"), (200, "")] {
+        for (status, body, says) in [
+            (413, "<html>nginx</html>", "too large"),
+            (401, "{}", "Sign in again"),
+            (504, "<html></html>", "version history"),
+            (200, "", "version history"),
+        ] {
             let mut b = bench(7, move |_| MockReply::json(status, body));
             b.publish();
             b.finish();
@@ -7472,7 +7518,7 @@ mod upload_tests {
             assert_eq!(ed.game.doc.cloud.as_ref().unwrap().version, 7);
             assert_eq!(ed.cloud.last_saved, None);
             let error = ed.cloud.save_error.as_deref().unwrap();
-            assert!(!error.contains("mock-session"), "{error}");
+            assert!(error.contains(says) && !error.contains('<') && !error.contains("mock-session"), "{error}");
             assert!(!b.toast(PublishToastKind::Published) && !b.toast(PublishToastKind::Publishing));
         }
     }
@@ -7494,6 +7540,35 @@ mod upload_tests {
         assert_eq!(b.uploads().len(), 1);
         assert_eq!(b.app.ed.cloud.last_saved, Some((8, VersionType::Published)));
         assert!(b.app.ed.game.doc.dirty(), "the edit made meanwhile was not published");
+    }
+
+    #[test]
+    fn a_retry_after_a_lost_answer_does_not_blame_someone_else() {
+        // Roblox made version 8, but its answer was lost.
+        let newest = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let made = newest.clone();
+        let mut b = bench_at(newest, move |_| {
+            made.store(8, std::sync::atomic::Ordering::SeqCst);
+            MockReply::json(504, "{}")
+        });
+        b.publish();
+        b.finish();
+        b.app.ed.cloud.save_error = None;
+        b.publish();
+        b.finish();
+        let conflict = b.app.ed.cloud.conflict.expect("nothing is overwritten without asking");
+        assert_eq!((conflict.opened, conflict.server), (7, 8));
+        assert_eq!(conflict.text().0, "Your last upload may have gone through");
+        assert_eq!(b.uploads().len(), 1);
+
+        let mut other = bench(8, |_| published(9));
+        other.publish();
+        other.finish();
+        assert!(other.app.ed.cloud.conflict.unwrap().text().0.starts_with("Someone saved"));
+        let mut unknown = bench(0, |_| published(9));
+        unknown.publish();
+        unknown.finish();
+        assert!(!unknown.app.ed.cloud.conflict.unwrap().text().1.contains("version 0"));
     }
 
     #[test]
