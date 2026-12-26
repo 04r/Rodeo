@@ -4387,6 +4387,8 @@ impl Editor {
                 self.new_place();
                 self.show_start_page();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingAction::Quit if self.hold_quit_for_upload() => {}
             PendingAction::Quit => {
                 // Cleanly close any live Team Create session (sends QUIC
                 // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.

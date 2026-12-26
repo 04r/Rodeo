@@ -169,7 +169,7 @@ impl Downloaded {
 
 fn save_error_advice(error: String) -> String {
     let lower = error.to_ascii_lowercase();
-    if ["timeout", "timed out", "dns", "lookup address", "address lookup", "name resolution", "failed to lookup"]
+    if ["could not reach roblox", "roblox did not confirm it", "timeout", "timed out", "dns", "lookup address", "address lookup", "name resolution", "failed to lookup"]
         .iter().any(|needle| lower.contains(needle))
     {
         format!("{error}\nUse File > Save to File As… to keep a local copy now. Check your connection and the latest Roblox version before retrying.")
@@ -246,8 +246,46 @@ pub struct Conflict {
     pub opened: u64,
     pub server: u64,
     pub vt: VersionType,
+    /// The last upload to this place got no answer: the newer version is
+    /// probably this person's own.
+    pub maybe_ours: bool,
 }
 
+impl Conflict {
+    fn text(&self) -> (&'static str, String) {
+        let Conflict { opened, server, .. } = self;
+        if *server == 0 {
+            return (
+                "Roblox didn't say which version of this place it has",
+                format!("You opened version {opened}. If someone saved since, saving now replaces their changes with yours."),
+            );
+        }
+        if self.maybe_ours {
+            return (
+                "Your last upload may have gone through",
+                format!(
+                    "Roblox didn't confirm it, and this place went from version {opened} to {server} since. That version is probably yours. \
+                     Overwrite saves the place as it is here now; if someone else saved in between, it replaces their changes."
+                ),
+            );
+        }
+        (
+            "Someone saved this place since you opened it",
+            format!("You opened version {opened}; Roblox now has version {server}. Saving now replaces their changes with yours."),
+        )
+    }
+}
+
+/// What the person answered when quitting would cut an upload off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitHold {
+    Asking,
+    Waiting,
+    /// Quit anyway.
+    LetGo,
+}
+
+#[derive(Clone)]
 struct SaveJob {
     document: u64,
     revision: u64,
@@ -505,7 +543,11 @@ pub struct CloudUi {
     pub status: Option<(u64, TeamCreateStatus)>,
     pub conflict: Option<Conflict>,
     conflict_from_dialog: bool,
+    /// The place whose last upload got no answer.
+    unconfirmed_place: Option<u64>,
     save_pending: bool,
+    /// Quitting waits for the upload under way.
+    quit_hold: Option<QuitHold>,
     upload_mode: Option<(u64, VersionType)>,
     upload_result: Option<Result<Option<u64>, String>>,
     pub save_error: Option<String>,
@@ -945,7 +987,9 @@ impl CloudUi {
             status: None,
             conflict: None,
             conflict_from_dialog: false,
+            unconfirmed_place: None,
             save_pending: false,
+            quit_hold: None,
             upload_mode: None,
             upload_result: None,
             save_error: None,
@@ -1282,6 +1326,7 @@ impl CloudUi {
             .then(|| doc.explicit_avatar_type())
             .flatten();
         let cache = self.cache.clone();
+        let stopped = job.clone();
         self.spawn(self.factory(client), move |api, tx| {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let result = (|| {
@@ -1340,20 +1385,8 @@ impl CloudUi {
                 }
                 Err(_) => {
                     // Never leave `save_pending` stuck true if encoding/upload panicked.
-                    let fallback = SaveJob {
-                        document: 0,
-                        revision: 0,
-                        universe: 0,
-                        place: 0,
-                        vt: VersionType::Saved,
-                        from_dialog: false,
-                        is_save_as: false,
-                        relink: false,
-                        source_place_name: String::new(),
-                        origin: None,
-                    };
                     let _ = tx.send(Msg::SaveFinished(
-                        fallback,
+                        stopped,
                         Err("Unexpected internal error while saving to Roblox".into()),
                     ));
                 }
@@ -5538,6 +5571,7 @@ impl Editor {
         match result {
             Ok(SaveOutcome::Saved { version }) => {
                 self.cloud.last_saved = Some((version, job.vt));
+                self.cloud.unconfirmed_place = None;
                 let moved = current && job.relink && self.live_team_create_ids().is_none() && job.origin.is_some();
                 let still_editing = (job.is_save_as && !moved && !job.source_place_name.is_empty())
                     .then_some(job.source_place_name.as_str());
@@ -5578,14 +5612,20 @@ impl Editor {
                 let error = format!("Roblox has a newer version of place {} (opened {opened}, server {server})", job.place);
                 self.warn(error.clone());
                 if current {
-                    self.cloud.conflict = Some(Conflict { opened, server, vt: job.vt });
+                    let maybe_ours = self.cloud.unconfirmed_place == Some(job.place);
+                    self.cloud.conflict = Some(Conflict { opened, server, vt: job.vt, maybe_ours });
                     self.cloud.conflict_from_dialog = job.from_dialog;
                     if job.from_dialog && self.cloud_upload_mode().is_some() {
                         self.cloud.upload_result = Some(Err(error));
                     }
+                } else {
+                    self.show_failed_toast(job.vt, &place_name);
                 }
             }
             Err(error) => {
+                if rustudio_account::cloud::is_unconfirmed(&error) {
+                    self.cloud.unconfirmed_place = Some(job.place);
+                }
                 let error = save_error_advice(error);
                 self.cloud.toasts.clear_publishing();
                 // MESSAGE_SYSTEM purple failure line, followed by the detailed error reason.
@@ -5601,8 +5641,20 @@ impl Editor {
                     } else {
                         self.cloud.save_error = Some(error);
                     }
+                } else {
+                    self.show_failed_toast(job.vt, &place_name);
                 }
             }
+        }
+    }
+
+    /// For a place no longer open: its dialogs are gone, and a line in Output
+    /// is easy to miss.
+    fn show_failed_toast(&mut self, vt: VersionType, place_name: &str) {
+        if vt == VersionType::Published {
+            self.cloud.toasts.show_publish_failed(place_name);
+        } else {
+            self.cloud.toasts.show_save_failed(place_name);
         }
     }
 
@@ -5628,6 +5680,7 @@ impl Editor {
         self.copy_save_modal(ctx);
         self.tc_confirm_modal(ctx);
         self.save_error_modal(ctx);
+        self.quit_modal(ctx);
         self.join_modal(ctx);
         self.live_connection_banner_ui(ctx);
         self.cloud.toasts.ui(ctx);
@@ -5977,11 +6030,9 @@ impl Editor {
         let mut pick: Option<u8> = None;
         egui::Modal::new(egui::Id::new("cloud_conflict")).show(ctx, |ui| {
             ui.set_max_width(440.0);
-            ui.label(RichText::new("Someone saved this place since you opened it").strong());
-            ui.label(format!(
-                "You opened version {}; Roblox now has version {}. Saving now replaces their changes with yours.",
-                c.opened, c.server
-            ));
+            let (title, text) = c.text();
+            ui.label(RichText::new(title).strong());
+            ui.label(text);
             if self.cloud.status.as_ref().is_some_and(|(_, s)| s.enabled == Some(true)) {
                 ui.label(
                     RichText::new("Team Create is on for this experience. Reopen the live session to merge current changes.")
@@ -5993,7 +6044,7 @@ impl Editor {
                 if ui.button("Overwrite").on_hover_text("Save your version on top of theirs").clicked() {
                     pick = Some(0);
                 }
-                if ui
+                if c.server != 0 && ui
                     .button(format!("Download version {}", c.server))
                     .on_hover_text("Open Roblox's newer version (your unsaved changes are discarded)")
                     .clicked()
@@ -6086,6 +6137,99 @@ impl Editor {
         if save_as {
             self.save_as();
         }
+    }
+
+    /// Whether quitting must wait: a save or a publish to Roblox is running,
+    /// and the end of the app would cut it off without a word. Called by File >
+    /// Exit and by the window's close button. A second request goes through.
+    ///
+    /// What Studio shows here is an estimate, not an observation.
+    pub(crate) fn hold_quit_for_upload(&mut self) -> bool {
+        if !self.cloud_upload_pending() || self.cloud.quit_hold.is_some() {
+            return false;
+        }
+        self.cloud.quit_hold = Some(QuitHold::Asking);
+        true
+    }
+
+    fn quit_modal(&mut self, ctx: &egui::Context) {
+        // Unsaved edits are asked about first (`confirm_discard`); that answer
+        // comes back through File > Exit's path.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.confirm_discard.is_none()
+            && self.harness.selftest.is_none()
+            && self.harness.run.screenshot.is_none()
+            && self.harness.run.bench.is_none()
+            && self.harness.ui_shots.is_none()
+            && self.hold_quit_for_upload()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let Some(hold) = self.cloud.quit_hold else { return };
+        if !self.cloud_upload_pending() {
+            self.cloud.quit_hold = None;
+            // After "Quit anyway", or with "Discard unsaved changes?" open, that
+            // dialog's answer decides: its Cancel means staying.
+            if hold != QuitHold::LetGo && self.confirm_discard.is_none() && self.upload_went_through() {
+                // Edits made meanwhile are still asked about.
+                self.request(PendingAction::Quit);
+            }
+            return;
+        }
+        if hold == QuitHold::LetGo {
+            if self.confirm_discard.is_none() && self.confirm_saving.is_none() {
+                // Cancelled: the next request to quit is held again.
+                self.cloud.quit_hold = None;
+            }
+            return;
+        }
+        let name = self.game.doc.cloud.as_ref().map(|o| o.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| self.game.doc.title.clone());
+        let (mut quit, mut wait, mut stay) = (false, false, false);
+        egui::Modal::new(egui::Id::new("cloud_quit")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(RichText::new("Still sending to Roblox").strong());
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if hold == QuitHold::Waiting {
+                    format!("rustudio quits when {name} is on Roblox.")
+                } else {
+                    format!("{name} is being sent to Roblox. Quitting now can cut it off.")
+                });
+            });
+            ui.horizontal(|ui| {
+                if hold == QuitHold::Asking {
+                    wait = ui.button("Wait").on_hover_text("Quits by itself once it is done").clicked();
+                } else {
+                    stay = ui.button("Don't quit").clicked();
+                }
+                quit = ui.button("Quit anyway").clicked();
+            });
+        });
+        if quit {
+            self.quit_despite_upload();
+        } else if wait {
+            self.cloud.quit_hold = Some(QuitHold::Waiting);
+        } else if stay {
+            self.cloud.quit_hold = None;
+        }
+    }
+
+    /// Quits as after a failed upload: the place keeps its unsaved mark, so
+    /// unsaved edits are asked about and the recovery copy stays until then.
+    fn quit_despite_upload(&mut self) {
+        self.cloud.quit_hold = Some(QuitHold::LetGo);
+        self.request(PendingAction::Quit);
+    }
+
+    /// Whether the upload that just ended succeeded. A failure is on screen as
+    /// an error, a conflict or a toast.
+    fn upload_went_through(&self) -> bool {
+        self.cloud.save_error.is_none()
+            && self.cloud.conflict.is_none()
+            && !matches!(self.cloud.upload_result, Some(Err(_)))
+            && !self.cloud.toasts.active().iter().any(|t| t.kind == crate::publish_toast::PublishToastKind::Failed)
     }
 
     /// File > Experience Settings: Studio's full Game Settings dialog (`src/game_settings_ui.rs`).
@@ -7358,6 +7502,305 @@ pub(crate) fn saved_place_terrain_of_place(bytes: &[u8]) -> Option<SavedPlaceTer
 #[cfg(test)]
 pub(crate) fn smooth_grid_of_place(bytes: &[u8]) -> Option<Vec<u8>> {
     saved_place_terrain_of_place(bytes)?.smooth_grid
+}
+
+/// Saves and publishes against a mock Roblox that misbehaves.
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use crate::app::{Harness, RustudioApp};
+    use crate::publish_toast::PublishToastKind;
+    use rustudio_account::mock::{MockReply, MockRequest, MockServer};
+    use rustudio_account::{Cookie, Profile};
+
+    const PLACE: u64 = 101;
+    const UNIVERSE: u64 = 102;
+
+    struct Bench {
+        ctx: egui::Context,
+        app: RustudioApp,
+        server: MockServer,
+    }
+
+    /// A place opened from Roblox at version 7, with an edit to publish.
+    /// `newest` is Roblox's version, `upload` answers the upload itself.
+    fn bench(newest: u64, upload: impl Fn(&MockRequest) -> MockReply + Send + Sync + 'static) -> Bench {
+        bench_at(Arc::new(newest.into()), upload)
+    }
+
+    fn bench_at(
+        newest: Arc<std::sync::atomic::AtomicU64>,
+        upload: impl Fn(&MockRequest) -> MockReply + Send + Sync + 'static,
+    ) -> Bench {
+        let server = MockServer::start(Arc::new(move |r: &MockRequest| {
+            if r.path.starts_with("/assetdelivery/") {
+                return MockReply::json(200, r#"{"locations":[{"location":"http://127.0.0.1:9/none"}]}"#)
+                    .with_header("roblox-assetversionnumber", &newest.load(std::sync::atomic::Ordering::SeqCst).to_string());
+            }
+            if r.method == "PATCH" && r.path.starts_with("/apis/assets/") {
+                return upload(r);
+            }
+            MockReply::json(200, "{}")
+        }))
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        let base = server.base.clone();
+        app.ed.cloud.api_override = Some(Arc::new(move || {
+            let profile = Profile { id: 1, name: "tester".into(), display_name: "tester".into() };
+            let session = rustudio_account::Session::unchecked(Cookie::new("mock-session")?, profile);
+            Some(CloudApi::new(session, Endpoints::mock(&base), None))
+        }));
+        app.ed.cloud.cache = PlaceCache {
+            root: std::env::temp_dir().join(format!("rustudio-upload-tests{}", server.base.replace([':', '/'], "-"))),
+        };
+        app.ed.game.doc.cloud = Some(CloudOrigin {
+            universe_id: UNIVERSE,
+            place_id: PLACE,
+            version: 7,
+            name: "Lobby".into(),
+            experience: "Lobby".into(),
+            root_place_id: PLACE,
+            creator_id: 1,
+            ..Default::default()
+        });
+        let mut bench = Bench { ctx, app, server };
+        bench.edit("Before");
+        bench
+    }
+
+    fn published(version: u64) -> MockReply {
+        MockReply::json(200, &format!(r#"{{"done":true,"response":{{"revisionId":"{version}","isPublished":true}}}}"#))
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.app.ed.cloud.cache.root);
+        }
+    }
+
+    impl Bench {
+        fn edit(&mut self, name: &str) {
+            let doc = &mut self.app.ed.game.doc;
+            let ws = doc.workspace().unwrap();
+            doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Folder").with_name(name));
+        }
+
+        fn publish(&mut self) {
+            self.app.ed.save_cloud(VersionType::Published, false);
+        }
+
+        fn finish(&mut self) {
+            let started = std::time::Instant::now();
+            while self.app.ed.cloud.save_pending {
+                assert!(started.elapsed().as_secs() < 30, "the publish never ended");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.app.ed.cloud_poll(&self.ctx);
+            }
+        }
+
+        fn quit_modal(&mut self) {
+            let ctx = self.ctx.clone();
+            ctx.run_ui(Default::default(), |ui| self.app.ed.quit_modal(ui.ctx())).textures_delta.clear();
+        }
+
+        fn toast(&self, kind: PublishToastKind) -> bool {
+            self.app.ed.cloud.toasts.active().iter().any(|t| t.kind == kind)
+        }
+
+        fn uploads(&self) -> Vec<MockRequest> {
+            self.server.requests().into_iter().filter(|r| r.method == "PATCH" && r.path.starts_with("/apis/assets/")).collect()
+        }
+    }
+
+    #[test]
+    fn a_failed_publish_keeps_the_place_unsaved_and_says_why() {
+        for (status, body, says) in [
+            (413, "<html>nginx</html>", "too large"),
+            (401, "{}", "Sign in again"),
+            (504, "<html></html>", "version history"),
+            (200, "", "version history"),
+        ] {
+            let mut b = bench(7, move |_| MockReply::json(status, body));
+            b.publish();
+            b.finish();
+            let ed = &b.app.ed;
+            assert!(ed.game.doc.dirty(), "HTTP {status}");
+            assert_eq!(ed.game.doc.cloud.as_ref().unwrap().version, 7);
+            assert_eq!(ed.cloud.last_saved, None);
+            let error = ed.cloud.save_error.as_deref().unwrap();
+            assert!(error.contains(says) && !error.contains('<') && !error.contains("mock-session"), "{error}");
+            assert!(!b.toast(PublishToastKind::Published) && !b.toast(PublishToastKind::Publishing));
+        }
+    }
+
+    #[test]
+    fn an_edit_made_during_a_publish_stays_unsaved_and_a_second_publish_waits() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let hold = gate.clone();
+        let mut b = bench(7, move |_| {
+            hold.wait();
+            published(8)
+        });
+        b.publish();
+        b.edit("During");
+        b.publish();
+        assert!(b.app.ed.cloud.save_error.take().unwrap().contains("already in progress"));
+        gate.wait();
+        b.finish();
+        assert_eq!(b.uploads().len(), 1);
+        assert_eq!(b.app.ed.cloud.last_saved, Some((8, VersionType::Published)));
+        assert!(b.app.ed.game.doc.dirty(), "the edit made meanwhile was not published");
+    }
+
+    #[test]
+    fn a_retry_after_a_lost_answer_does_not_blame_someone_else() {
+        // Roblox made version 8, but its answer was lost.
+        let newest = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let made = newest.clone();
+        let mut b = bench_at(newest, move |_| {
+            made.store(8, std::sync::atomic::Ordering::SeqCst);
+            MockReply::json(504, "{}")
+        });
+        b.publish();
+        b.finish();
+        b.app.ed.cloud.save_error = None;
+        b.publish();
+        b.finish();
+        let conflict = b.app.ed.cloud.conflict.expect("nothing is overwritten without asking");
+        assert_eq!((conflict.opened, conflict.server), (7, 8));
+        assert_eq!(conflict.text().0, "Your last upload may have gone through");
+        assert_eq!(b.uploads().len(), 1);
+
+        let mut other = bench(8, |_| published(9));
+        other.publish();
+        other.finish();
+        assert!(other.app.ed.cloud.conflict.unwrap().text().0.starts_with("Someone saved"));
+        let mut unknown = bench(0, |_| published(9));
+        unknown.publish();
+        unknown.finish();
+        assert!(!unknown.app.ed.cloud.conflict.unwrap().text().1.contains("version 0"));
+    }
+
+    #[test]
+    fn quitting_waits_for_a_publish_and_a_failed_one_keeps_the_app_open() {
+        for succeeds in [true, false] {
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let hold = gate.clone();
+            let mut b = bench(7, move |_| {
+                hold.wait();
+                if succeeds { published(8) } else { MockReply::json(403, "{}") }
+            });
+            assert!(!b.app.ed.hold_quit_for_upload(), "nothing is being sent yet");
+            b.publish();
+            // File > Exit: without the hold this ends the process here.
+            b.app.ed.start.visible = true;
+            b.app.ed.request(PendingAction::Quit);
+            assert_eq!(b.app.ed.cloud.quit_hold, Some(QuitHold::Asking));
+            assert!(!b.app.ed.hold_quit_for_upload(), "a second request to quit goes through");
+            b.app.ed.start.visible = false;
+            gate.wait();
+            b.finish();
+            assert_eq!(b.app.ed.upload_went_through(), succeeds);
+            if succeeds {
+                b.edit("Meanwhile");
+            }
+            b.quit_modal();
+            assert_eq!(b.app.ed.cloud.quit_hold, None);
+            // Goes on to quit only after a success, and asks about new edits.
+            assert_eq!(b.app.ed.confirm_discard.is_some(), succeeds);
+        }
+    }
+
+    #[test]
+    fn quitting_despite_an_upload_still_asks_about_unsaved_edits() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let hold = gate.clone();
+        let mut b = bench(7, move |_| {
+            hold.wait();
+            published(8)
+        });
+        b.publish();
+        b.app.ed.start.visible = false;
+        assert!(b.app.ed.hold_quit_for_upload());
+        b.app.ed.quit_despite_upload();
+        assert!(b.app.ed.game.doc.dirty());
+        assert!(matches!(b.app.ed.confirm_discard, Some(PendingAction::Quit)));
+        b.quit_modal();
+        assert!(!b.app.ed.hold_quit_for_upload(), "the answer to it quits");
+        gate.wait();
+        b.finish();
+    }
+
+    #[test]
+    fn cancelling_after_quit_anyway_keeps_the_app_open() {
+        // The upload ends before the dialog is cancelled, or after.
+        for cancel_first in [true, false] {
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let hold = gate.clone();
+            let mut b = bench(7, move |_| {
+                hold.wait();
+                published(8)
+            });
+            b.publish();
+            b.app.ed.start.visible = false;
+            assert!(b.app.ed.hold_quit_for_upload());
+            b.app.ed.quit_despite_upload();
+            b.quit_modal();
+            if cancel_first {
+                b.app.ed.confirm_discard = None;
+                b.quit_modal();
+                assert!(b.app.ed.hold_quit_for_upload(), "a later request to quit is held again");
+                b.app.ed.quit_despite_upload();
+                // Cancelled in the frame where the upload ends.
+                b.app.ed.confirm_discard = None;
+            }
+            gate.wait();
+            b.finish();
+            assert!(b.app.ed.upload_went_through());
+            // With an unsaved edit, a request to quit asks instead of ending the process.
+            b.edit("Meanwhile");
+            b.quit_modal();
+            assert_eq!(b.app.ed.confirm_discard.is_some(), !cancel_first, "cancelling means staying");
+            assert_eq!(b.app.ed.cloud.quit_hold, None);
+        }
+    }
+
+    #[test]
+    fn an_upload_that_ends_does_not_answer_the_discard_dialog() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let hold = gate.clone();
+        let mut b = bench(7, move |_| {
+            hold.wait();
+            published(8)
+        });
+        b.publish();
+        b.app.ed.start.visible = false;
+        assert!(b.app.ed.hold_quit_for_upload());
+        // Another action's question: a request to quit would replace it.
+        b.app.ed.confirm_discard = Some(PendingAction::New);
+        gate.wait();
+        b.finish();
+        b.edit("Meanwhile");
+        b.quit_modal();
+        assert!(matches!(b.app.ed.confirm_discard, Some(PendingAction::New)));
+    }
+
+    #[test]
+    fn a_publish_that_fails_after_its_place_was_closed_is_shown() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let hold = gate.clone();
+        let mut b = bench(7, move |_| {
+            hold.wait();
+            MockReply::json(403, "{}")
+        });
+        b.publish();
+        b.app.ed.set_document(Document::new_place());
+        gate.wait();
+        b.finish();
+        assert!(b.toast(PublishToastKind::Failed), "only a line in Output said that nothing was published");
+        assert!(b.app.ed.cloud.save_error.is_none(), "the place now open is not the one that failed");
+    }
 }
 
 #[cfg(test)]

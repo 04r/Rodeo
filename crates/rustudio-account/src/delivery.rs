@@ -77,6 +77,29 @@ impl DeliveryRefusal {
     }
 }
 
+/// What a refused save, publish or upload means: `HTTP 409: …`, in Roblox's
+/// words when it gave any, else in plain ones. Never the page or the JSON
+/// Roblox's proxies answer with.
+pub(crate) fn refusal(status: u16, body: &str, told: Option<String>) -> String {
+    let told = told.or_else(|| {
+        let text = body.trim();
+        (!text.is_empty() && !text.starts_with(['<', '{', '[', '"'])).then(|| text.to_string())
+    });
+    let plain = match status {
+        401 => "Roblox no longer accepts this sign-in",
+        403 => "this account isn't allowed to do that",
+        404 => "Roblox can't find it; it may have been deleted",
+        409 => "another change is in progress on Roblox; wait a moment, then retry",
+        413 => "the file is too large for Roblox",
+        429 => "too many requests; wait a minute, then retry",
+        500..=599 => "Roblox has a problem right now; try again later",
+        _ => "Roblox didn't say why",
+    };
+    let why = told.as_deref().unwrap_or(plain);
+    let next = if status == 401 { ". Sign in again, then retry." } else { "" };
+    format!("HTTP {status}: {}{next}", if next.is_empty() { why } else { why.trim_end_matches('.') })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
