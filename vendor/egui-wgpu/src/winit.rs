@@ -1108,16 +1108,19 @@ impl Painter {
             return vsync_sec;
         }
 
-        if surface_state.width == 0 || surface_state.height == 0 {
-            let size = window.inner_size();
-            if size.width > 0 && size.height > 0 {
+        // rustudio: Reconcile swapchain dimensions against `window.inner_size()`
+        // so a missed or early resize event (e.g. Android landscape rotation)
+        // never leaves the swapchain stuck at stale portrait/landscape bounds.
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            if surface_state.width != size.width || surface_state.height != size.height {
                 surface_state.width = size.width;
                 surface_state.height = size.height;
                 surface_state.needs_reconfigure = true;
-            } else {
-                self.context.request_repaint_of(viewport_id);
-                return vsync_sec;
             }
+        } else if surface_state.width == 0 || surface_state.height == 0 {
+            self.context.request_repaint_of(viewport_id);
+            return vsync_sec;
         }
 
         let mut encoder =

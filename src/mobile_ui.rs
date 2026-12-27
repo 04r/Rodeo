@@ -1564,6 +1564,7 @@ pub struct MobileUiState {
     pub drawer_page: usize,
     /// `[0, 1]` slide/fade progress after rotating the Panels Dock page.
     pub drawer_page_anim: f32,
+    live_ime_open: bool,
     was_ime_open: bool,
     /// Locks drawer geometry while a finger/pointer is held down so a transient
     /// `ime_open` focus blur during text selection never resizes the drawer mid-drag.
@@ -1718,6 +1719,7 @@ impl Default for MobileUiState {
             scripts_filter: 0,
             drawer_page: 0,
             drawer_page_anim: 1.0,
+            live_ime_open: false,
             was_ime_open: false,
             locked_drawer_rect: None,
             anims,
@@ -4156,6 +4158,7 @@ impl Editor {
         let insets = crate::android_bridge::safe_insets_for(ctx);
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ctx);
         let ime_h = crate::android_bridge::ime_height_for(ctx);
+        self.mobile_ui.live_ime_open = ime_h > 40.0;
 
         // Advance smooth Mobile UI animations (only requests repaint while moving).
         {
@@ -4328,10 +4331,23 @@ impl Editor {
             );
         }
 
+        let browser_occludes_viewport = !playing
+            && !self.mobile_ui.customize_mode
+            && self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
+            && self.mobile_ui.browser_fullscreen
+            && self.mobile_ui.anims.drawer >= 0.99;
+
         // 1. Full-bleed 3D viewport!
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
+                if browser_occludes_viewport {
+                    // Fullscreen opaque Browser WebView covers the entire viewport;
+                    // skip 3D scene rendering behind it to avoid GPU/RAM contention
+                    // (especially Android Browser ANRs).
+                    self.game.viewport_rect = ui.available_rect_before_wrap();
+                    return;
+                }
                 if self.game.is_multi_window() {
                     if let Some(idx) = self.game.focused_play_client() {
                         let client_rect = ui.available_rect_before_wrap();
@@ -4697,9 +4713,10 @@ impl Editor {
         if self.mobile_ui.customize_mode || self.mobile_client_playing() {
             return false;
         }
-        (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser) && self.mobile_ui.browser_fullscreen)
-            || (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
-                && (self.mobile_ui.browser_fullscreen || self.mobile_ui.was_ime_open))
+        (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
+            && (self.mobile_ui.browser_fullscreen
+                || self.mobile_ui.live_ime_open
+                || self.mobile_ui.was_ime_open))
             || (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
             || (self
                 .mobile_ui
@@ -5373,7 +5390,13 @@ impl Editor {
         insets: [f32; 4],
         portrait: bool,
     ) {
-        if !self.mobile_ui.virtual_keyboard.enabled || self.mobile_ui.customize_mode {
+        if !self.mobile_ui.virtual_keyboard.enabled
+            || self.mobile_ui.customize_mode
+            || (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
+                && (self.mobile_ui.browser_fullscreen
+                    || self.mobile_ui.live_ime_open
+                    || self.mobile_ui.was_ime_open))
+        {
             self.mobile_ui.virtual_keyboard.panel_rect = Rect::NOTHING;
             return;
         }
@@ -5414,7 +5437,9 @@ impl Editor {
             || self.plugin_store.ui.open
             || self.game.account.open
             || (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
-                && (self.mobile_ui.browser_fullscreen || self.mobile_ui.was_ime_open))
+                && (self.mobile_ui.browser_fullscreen
+                    || self.mobile_ui.live_ime_open
+                    || self.mobile_ui.was_ime_open))
             || (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
             || (self.mobile_ui.open_drawer.is_some_and(MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen)
@@ -10634,7 +10659,9 @@ impl Editor {
             && !scripts_browsing
             && (ime_open || drawer_rect.height() < 260.0))
             || (assistant_typing_ime && drawer_rect.height() < 260.0)
-            || (ime_open && drawer != MobileDrawer::Browser && drawer_rect.height() < 230.0);
+            || (ime_open
+                && ((drawer == MobileDrawer::Browser && !portrait)
+                    || drawer_rect.height() < 230.0));
         let slide_off = if portrait || wide_bottom {
             Vec2::new(0.0, (1.0 - ease) * (drawer_rect.height() * 0.45 + 32.0))
         } else {
@@ -15226,5 +15253,32 @@ mod tests {
         assert!(!ed.mobile_anim_showcase_active());
         ed.set_mobile_hud_hidden(false);
         assert!(ed.mobile_ui.open_drawer.is_none());
+    }
+
+    #[test]
+    fn browser_mobile_chrome_hides_immediately_on_live_ime_without_one_frame_lag() {
+        use crate::mobile_ui::MobileDrawer;
+        let _mode =
+            rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.mobile_ui.open_drawer = Some(MobileDrawer::Browser);
+        ed.mobile_ui.browser_fullscreen = false;
+        ed.mobile_ui.was_ime_open = false;
+        ed.mobile_ui.live_ime_open = false;
+        assert!(
+            !ed.mobile_chrome_hidden(),
+            "non-fullscreen Browser without IME should keep mobile chrome visible"
+        );
+        // Simulate first frame where IME opens before `mobile_active_drawer` updates `was_ime_open`.
+        ed.mobile_ui.live_ime_open = true;
+        assert!(
+            ed.mobile_chrome_hidden(),
+            "Browser must hide surrounding mobile chrome immediately on the first live-IME frame"
+        );
     }
 }

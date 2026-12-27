@@ -73,8 +73,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class RustudioActivity extends NativeActivity {
     private final BrowserPanel browserPanel = new BrowserPanel(this);
-    public void updateBrowser(String frame) { runOnUiThread(() -> browserPanel.update(frame)); }
+    public void updateBrowser(String frame) { browserPanel.enqueueUpdate(frame); }
     public String browserStatus() { return browserPanel.status; }
+    boolean isImeDesired() { return imeDesired; }
 
     private final DeviceDiscovery playDiscovery = new DeviceDiscovery();
     public void browseRustudio(boolean on) { runOnUiThread(() -> playDiscovery.browse(this, on)); }
@@ -116,6 +117,10 @@ public class RustudioActivity extends NativeActivity {
     };
     private boolean windowMetricsObserverInstalled = false;
     private ClipboardManager.OnPrimaryClipChangedListener clipboardListener = null;
+    private volatile String cachedClipboard = null;
+    private volatile boolean clipboardCacheDirty = true;
+    private volatile long lastClipboardTimestamp = -1L;
+    private volatile long lastSelfClipboardSetUptimeMs = 0L;
     private PowerManager.OnThermalStatusChangedListener thermalStatusListener = null;
     private final Runnable imeDropRecheckRunnable = () -> pushWindowMetricsToNative();
 
@@ -441,26 +446,72 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
-    private boolean hasClipboardTextOnUiThread() {
+    private void pushClipboardHasTextToNative() {
+        boolean hasText = false;
         try {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null || !cm.hasPrimaryClip()) {
-                return false;
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipDescription desc = cm.getPrimaryClipDescription();
+                if (desc == null) {
+                    hasText = true;
+                    clipboardCacheDirty = true;
+                } else {
+                    hasText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
+                        || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                        || desc.hasMimeType("text/*");
+                    long sinceSelf = android.os.SystemClock.uptimeMillis() - lastSelfClipboardSetUptimeMs;
+                    boolean recentSelf = sinceSelf >= 0L && sinceSelf < 500L && "Rustudio".equals(desc.getLabel());
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        long ts = desc.getTimestamp();
+                        if (ts != lastClipboardTimestamp) {
+                            if (recentSelf) {
+                                lastClipboardTimestamp = ts;
+                            } else {
+                                clipboardCacheDirty = true;
+                            }
+                        }
+                    } else if (!recentSelf) {
+                        clipboardCacheDirty = true;
+                    }
+                }
+            } else {
+                cachedClipboard = null;
+                clipboardCacheDirty = false;
+                lastClipboardTimestamp = -1L;
             }
-            ClipDescription desc = cm.getPrimaryClipDescription();
-            if (desc == null) {
-                return true;
-            }
-            return desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
-                || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
-                || desc.hasMimeType("text/*");
         } catch (Throwable ignored) {
-            return false;
+            clipboardCacheDirty = true;
         }
+        safeNativeHasClipboardText(hasText);
     }
 
-    private void pushClipboardHasTextToNative() {
-        safeNativeHasClipboardText(hasClipboardTextOnUiThread());
+    private String readClipboardOnUiThread() {
+        String text = null;
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence seq = clip.getItemAt(0).coerceToText(this);
+                    if (seq != null) {
+                        text = seq.toString();
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ClipDescription desc = clip != null ? clip.getDescription() : cm.getPrimaryClipDescription();
+                    if (desc != null) {
+                        lastClipboardTimestamp = desc.getTimestamp();
+                    }
+                }
+            } else {
+                lastClipboardTimestamp = -1L;
+            }
+            cachedClipboard = text;
+            clipboardCacheDirty = false;
+            safeNativeHasClipboardText(text != null && !text.isEmpty());
+        } catch (Exception ignored) {
+        }
+        return text;
     }
 
     private void pushWindowMetricsToNative() {
@@ -877,7 +928,11 @@ public class RustudioActivity extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!imeDesired && lastImeHeightDp <= 10.0f) {
+            applyImmersiveMode();
+        }
         browserPanel.onResume();
+        pushClipboardHasTextToNative();
     }
 
     @Override
@@ -890,13 +945,24 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (!imeDesired && lastImeHeightDp <= 10.0f) {
+            applyImmersiveMode();
+        }
         safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
         pushWindowMetricsToNative();
         Window w = getWindow();
         View d = w != null ? w.getDecorView() : null;
         if (d != null) {
             d.requestApplyInsets();
-            d.post(this::pushWindowMetricsToNative);
+            d.post(() -> {
+                if (!imeDesired && lastImeHeightDp <= 10.0f) {
+                    applyImmersiveMode();
+                }
+                pushWindowMetricsToNative();
+                browserPanel.onConfigurationChanged();
+            });
+        } else {
+            browserPanel.onConfigurationChanged();
         }
     }
 
@@ -1191,11 +1257,27 @@ public class RustudioActivity extends NativeActivity {
         }
         if (insets != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
-                l = Math.max(l, cut.left);
-                t = Math.max(t, cut.top);
-                r = Math.max(r, cut.right);
-                b = Math.max(b, cut.bottom);
+                Insets safe = insets.getInsets(
+                    WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars()
+                );
+                l = Math.max(l, safe.left);
+                t = Math.max(t, safe.top);
+                r = Math.max(r, safe.right);
+                b = Math.max(b, safe.bottom);
+            } else {
+                int sysL = Math.max(0, insets.getSystemWindowInsetLeft());
+                int sysT = Math.max(0, insets.getSystemWindowInsetTop());
+                int sysR = Math.max(0, insets.getSystemWindowInsetRight());
+                // Cap bottom system window inset by stableInsetBottom so IME height
+                // is never mixed into safe-area insets on API 28-29.
+                int sysB = Math.max(0, Math.min(
+                    insets.getSystemWindowInsetBottom(),
+                    insets.getStableInsetBottom()
+                ));
+                l = Math.max(l, sysL);
+                t = Math.max(t, sysT);
+                r = Math.max(r, sysR);
+                b = Math.max(b, sysB);
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 DisplayCutout cutout = insets.getDisplayCutout();
@@ -1925,12 +2007,22 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void clipboardSet(String text) {
-        safeNativeHasClipboardText(text != null && !text.isEmpty());
+        String normalized = text != null ? text : "";
+        cachedClipboard = normalized;
+        clipboardCacheDirty = false;
+        lastSelfClipboardSetUptimeMs = android.os.SystemClock.uptimeMillis();
+        safeNativeHasClipboardText(!normalized.isEmpty());
         runOnUiThread(() -> {
             try {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Rustudio", text != null ? text : ""));
+                    cm.setPrimaryClip(ClipData.newPlainText("Rustudio", normalized));
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ClipDescription desc = cm.getPrimaryClipDescription();
+                        if (desc != null) {
+                            lastClipboardTimestamp = desc.getTimestamp();
+                        }
+                    }
                 }
             } catch (Exception ignored) {
             }
@@ -1938,30 +2030,30 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public String clipboardGet() {
-        AtomicReference<String> out = new AtomicReference<>(null);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readClipboardOnUiThread();
+        }
+        if (!clipboardCacheDirty) {
+            return cachedClipboard;
+        }
+        AtomicReference<String> out = new AtomicReference<>(cachedClipboard);
         CountDownLatch latch = new CountDownLatch(1);
         runOnUiThread(() -> {
             try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null && cm.hasPrimaryClip()) {
-                    ClipData clip = cm.getPrimaryClip();
-                    if (clip != null && clip.getItemCount() > 0) {
-                        CharSequence seq = clip.getItemAt(0).coerceToText(this);
-                        if (seq != null) {
-                            out.set(seq.toString());
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
+                out.set(readClipboardOnUiThread());
             } finally {
                 latch.countDown();
             }
         });
         try {
-            latch.await(1500, TimeUnit.MILLISECONDS);
+            if (latch.await(150, TimeUnit.MILLISECONDS)) {
+                return out.get();
+            }
         } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
-        return out.get();
+        // UI thread may be blocked in NativeActivity's cond.wait(); never stall 1.5s.
+        return cachedClipboard;
     }
 
     public boolean shareText(String title, String text) {
