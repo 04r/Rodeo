@@ -1023,6 +1023,10 @@ impl Dialog {
         q.is_empty()
             || (o.key == "hide_ai_features" && ["assistant", "code assist", "ai generator"]
                 .iter().any(|name| name.contains(&q)))
+            || (o.key == "script_bottom_toolbar"
+                && ["bottom bar", "keyboard bar", "snippet bar", "touch buttons", "quick bar"]
+                    .iter()
+                    .any(|name| name.contains(&q)))
             || (o.key == "resolution" && "quality preset".contains(&q))
             || (o.key == "rotation_lock" && "screen orientation".contains(&q))
             || o.cat.to_lowercase().contains(&q)
@@ -2855,6 +2859,18 @@ mod tests {
                 "virtual_mouse_sensitivity",
             ]
         );
+    }
+
+    #[test]
+    fn search_finds_script_bottom_toolbar_option() {
+        for query in ["bottom bar", "toolbar", "buttons", "keyboard"] {
+            let mut dlg = Dialog::default();
+            dlg.search = query.to_string();
+            let found = rustudio_core::rustudio_settings::OPTS
+                .iter()
+                .any(|o| o.key == "script_bottom_toolbar" && dlg.matches_opt(o));
+            assert!(found, "expected query {query:?} to match script_bottom_toolbar");
+        }
     }
 
     #[test]

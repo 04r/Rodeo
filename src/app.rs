@@ -7262,7 +7262,7 @@ impl RustudioApp {
         ed.ui.space.update(&ctx);
         let compact = ed.ui.space.compact;
         let desktop_script_focus = ed.sync_desktop_script_focus(&ctx);
-        let (dock_side_l, dock_side_r, dock_bot_pad) = {
+        let (dock_side_l, dock_side_r, dock_top_pad, dock_bot_pad) = {
             let _p = rustudio_core::bench::scope("editor_chrome");
             let touch_dev = rustudio_core::rustudio_settings::touch_device();
             let screen = ctx.content_rect();
@@ -7366,7 +7366,12 @@ impl RustudioApp {
                 ed.hud.ribbon_layer = None;
             }
             let status = desktop_script_focus.is_none() && ed.ui.show_status_bar && !touch_dev;
-            (side_l, side_r, if status { 0.0 } else { bot_pad })
+            (
+                side_l,
+                side_r,
+                if desktop_script_focus.is_some() { top_pad } else { 0.0 },
+                if status { 0.0 } else { bot_pad },
+            )
         };
 
         // Editor::start_run requests this when a playtest begins.
@@ -7389,12 +7394,12 @@ impl RustudioApp {
         let mut dock_sep_w = 1.0_f32;
         let mut dock_sep_extra = 175.0_f32;
         let mut central_frame = egui::Frame::new().fill(theme::bg());
-        if dock_side_l > 0.0 || dock_side_r > 0.0 || dock_bot_pad > 0.0 {
+        if dock_side_l > 0.0 || dock_side_r > 0.0 || dock_top_pad > 0.0 || dock_bot_pad > 0.0 {
             let to_i8 = |v: f32| v.round().clamp(0.0, 120.0) as i8;
             central_frame = central_frame.inner_margin(egui::Margin {
                 left: to_i8(dock_side_l),
                 right: to_i8(dock_side_r),
-                top: 0,
+                top: to_i8(dock_top_pad),
                 bottom: to_i8(dock_bot_pad),
             });
         }

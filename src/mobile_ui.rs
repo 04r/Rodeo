@@ -12160,6 +12160,7 @@ impl Editor {
                     }
                     if undo_resp.clicked() && can_undo {
                         if let Some(r) = active {
+                            outcome.mutated = true;
                             android_bridge::haptic(HapticKind::Tick);
                             self.script_mobile_action(
                                 ui.ctx(),
@@ -12182,6 +12183,7 @@ impl Editor {
                     }
                     if redo_resp.clicked() && can_redo {
                         if let Some(r) = active {
+                            outcome.mutated = true;
                             android_bridge::haptic(HapticKind::Tick);
                             self.script_mobile_action(
                                 ui.ctx(),
@@ -12252,6 +12254,7 @@ impl Editor {
                             outcome.touched = true;
                         }
                         if resp.clicked() {
+                            outcome.mutated = true;
                             android_bridge::haptic(HapticKind::Tick);
                             if let Some(r) = active {
                                 self.script_mobile_action(
@@ -12328,6 +12331,7 @@ impl Editor {
 
                     if action_pill(ui, "All", false, if tight_w { 34.0 } else { 38.0 }) {
                         if let Some(r) = active {
+                            outcome.mutated = true;
                             android_bridge::haptic(HapticKind::Tick);
                             self.script_mobile_action(
                                 ui.ctx(),
@@ -12356,6 +12360,7 @@ impl Editor {
                                 r,
                                 crate::script_editor::ScriptMobileAction::Cut,
                             ) {
+                                outcome.mutated = true;
                                 android_bridge::haptic(HapticKind::Click);
                                 android_bridge::clipboard_set(&txt);
                                 ui.ctx().copy_text(txt);
@@ -12366,6 +12371,7 @@ impl Editor {
                         if let Some(r) = active {
                             if let Some(clip) = android_bridge::clipboard_get() {
                                 if !clip.is_empty() {
+                                    outcome.mutated = true;
                                     android_bridge::haptic(HapticKind::Click);
                                     self.script_mobile_action(
                                         ui.ctx(),
@@ -12738,8 +12744,9 @@ impl Editor {
             ui.add_space(2.0);
         }
 
-        // Always dock the unified quick-action & Luau keycap toolbar at the bottom
-        // edge right above the soft keyboard across all orientations and devices.
+        // Dock the unified quick-action & Luau keycap toolbar at the bottom
+        // edge right above the soft keyboard across all orientations and devices,
+        // unless disabled in Studio Settings > rustudio > Script Editor.
         let mut avail = ui.available_rect_before_wrap();
         // A held finger can lock the drawer to its pre-keyboard bounds.
         // Follow the IME edge even while the drawer is locked.
@@ -12747,18 +12754,25 @@ impl Editor {
             let keyboard_top = ui.ctx().content_rect().bottom() - android_bridge::ime_height_for(ui.ctx());
             avail.max.y = avail.max.y.min(keyboard_top - 2.0).max(avail.min.y);
         }
-        let (editor_rect, toolbar_rect) = crate::script_editor::script_bottom_toolbar_split(avail);
+        let (editor_rect, bar_outcome) =
+            if rustudio_core::rustudio_settings::script_bottom_toolbar() {
+                let (editor_rect, toolbar_rect) =
+                    crate::script_editor::script_bottom_toolbar_split(avail);
 
-        // Render the bottom toolbar BEFORE `script_tab_ui` so snippet/Tab/Undo/
-        // Copy/Cut/Paste taps apply on the exact same frame with zero lag.
-        let mut bar_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("mobile_script_bottom_toolbar")
-                .max_rect(toolbar_rect),
-        );
-        bar_ui.set_clip_rect(toolbar_rect);
-        let bar_outcome =
-            self.render_script_bottom_toolbar(&mut bar_ui, toolbar_rect, active, ime_open);
+                // Render the bottom toolbar BEFORE `script_tab_ui` so snippet/Tab/Undo/
+                // Copy/Cut/Paste taps apply on the exact same frame with zero lag.
+                let mut bar_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("mobile_script_bottom_toolbar")
+                        .max_rect(toolbar_rect),
+                );
+                bar_ui.set_clip_rect(toolbar_rect);
+                let outcome =
+                    self.render_script_bottom_toolbar(&mut bar_ui, toolbar_rect, active, ime_open);
+                (editor_rect, outcome)
+            } else {
+                (avail, ScriptBottomToolbarOutcome::default())
+            };
 
         if let Some(r) = self.mobile_ui.active_script {
             ui.scope_builder(
@@ -12782,7 +12796,9 @@ impl Editor {
             } else if let Some(r) = active {
                 ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new(("script_text", r))));
                 if !self.mobile_ui.script_touch_select && !self.mobile_ui.script_ime_suppressed {
-                    android_bridge::keep_keyboard_alive();
+                    if bar_outcome.mutated {
+                        android_bridge::keep_keyboard_alive();
+                    }
                     let ime_r = editor_rect;
                     ui.ctx().output_mut(|o| {
                         if o.ime.is_none() {
@@ -13941,6 +13957,7 @@ impl Editor {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ScriptBottomToolbarOutcome {
     pub touched: bool,
+    pub mutated: bool,
     pub dismissed_keyboard: bool,
     pub opened_keyboard: bool,
 }

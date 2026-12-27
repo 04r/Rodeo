@@ -699,6 +699,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Choice(CURSOR_STYLES),
     },
     Opt {
+        key: "script_bottom_toolbar",
+        cat: "Script Editor",
+        label: "Touch bottom toolbar",
+        desc: "Show the quick-action and Luau snippet bar (Undo/Redo, Tab, brackets, local/end, Copy/Cut/Paste, Hide Keyboard) at the bottom of the Script Editor on touch devices and Mobile UI.",
+        env: "RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "addon_ui_theme",
         cat: "Addons",
         label: "UI theme",
@@ -842,6 +850,7 @@ static ARROW_KEY_CAMERA_SNAP_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=f
 static ARROW_KEY_CAMERA_SNAP_HOLD_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
 #[cfg(not(target_arch = "wasm32"))]
 static LUAU_ANALYSIS_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static SCRIPT_BOTTOM_TOOLBAR_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
 #[cfg(target_os = "android")]
 static KEEP_MOUSE_IN_APP_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
 
@@ -891,6 +900,10 @@ fn sync_cached_bool_flag(key: &str, saved: Option<&Value>) {
             &LUAU_ANALYSIS_CACHE,
             resolve_bool_on_default(env("RUSTUDIO_LUAU_ANALYSIS").as_deref(), saved),
         ),
+        "script_bottom_toolbar" => store_cached_bool(
+            &SCRIPT_BOTTOM_TOOLBAR_CACHE,
+            resolve_bool_on_default(env("RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR").as_deref(), saved),
+        ),
         #[cfg(target_os = "android")]
         "keep_mouse_in_app" => store_cached_bool(
             &KEEP_MOUSE_IN_APP_CACHE,
@@ -927,6 +940,7 @@ fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
     );
     #[cfg(not(target_arch = "wasm32"))]
     sync_cached_bool_flag("luau_analysis", vals.get("luau_analysis"));
+    sync_cached_bool_flag("script_bottom_toolbar", vals.get("script_bottom_toolbar"));
     #[cfg(target_os = "android")]
     sync_cached_bool_flag("keep_mouse_in_app", vals.get("keep_mouse_in_app"));
     if let Some(v) = vals.get("fly_gizmos") {
@@ -1100,6 +1114,18 @@ pub fn luau_analysis() -> bool {
 #[cfg(target_arch = "wasm32")]
 pub fn luau_analysis() -> bool {
     false
+}
+
+/// Show the quick-action and Luau snippet toolbar at the bottom of the Script
+/// Editor on touch devices and Mobile UI (`RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR`,
+/// then saved, then `true`).
+pub fn script_bottom_toolbar() -> bool {
+    cached_bool(
+        &SCRIPT_BOTTOM_TOOLBAR_CACHE,
+        "RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR",
+        "script_bottom_toolbar",
+        true,
+    )
 }
 
 pub fn resolve_bool_on_default(env: Option<&str>, saved: Option<&Value>) -> bool {
@@ -1762,6 +1788,7 @@ pub fn shown(o: &Opt) -> Shown {
         "team_create_read_only" => Shown::Bool(team_create_read_only()),
         #[cfg(not(target_arch = "wasm32"))]
         "luau_analysis" => Shown::Bool(luau_analysis()),
+        "script_bottom_toolbar" => Shown::Bool(script_bottom_toolbar()),
         "core_scripts" => Shown::Bool(core_scripts()),
         "builtin_plugins" => Shown::Bool(builtin_plugins()),
         "builtin_toolbox" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::Toolbox) == ToolImpl::Roblox)),
@@ -3037,6 +3064,25 @@ mod tests {
         set_bool(o.key, true);
         assert_eq!(saved(o.key), None);
         if overridden_by(o).is_none() {
+            assert!(matches!(shown(o), Shown::Bool(true)));
+        }
+    }
+
+    #[test]
+    fn script_bottom_toolbar_is_opt_out_and_live() {
+        let o = opt("script_bottom_toolbar");
+        assert!(bool_default(o.key));
+        assert!(!restart_pending(o));
+        set_bool(o.key, false);
+        assert_eq!(saved(o.key), Some(json!(false)));
+        if overridden_by(o).is_none() {
+            assert!(!script_bottom_toolbar());
+            assert!(matches!(shown(o), Shown::Bool(false)));
+        }
+        set_bool(o.key, true);
+        assert_eq!(saved(o.key), None);
+        if overridden_by(o).is_none() {
+            assert!(script_bottom_toolbar());
             assert!(matches!(shown(o), Shown::Bool(true)));
         }
     }
