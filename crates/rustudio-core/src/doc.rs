@@ -203,6 +203,53 @@ struct Journal {
     /// The joint graph's position (crates/rustudio-engine/src/domains/world_part.rs), read through
     /// `&self`: 0 = not reading, else the next sequence number + 1.
     graph_pos: std::sync::atomic::AtomicU64,
+    /// Filtered spatial-grid journal: retains only marks relevant to
+    /// `SpatialGrid` (non-pure-GUI tree marks, part geometry/flags, rigid
+    /// joint links). Readable through `&self` by sequence number so both the
+    /// main VM and parallel Actor VMs sync incrementally in O(dirty).
+    spatial_base: u64,
+    spatial_marks: Vec<Mark>,
+    /// Highest sequence number + 1 observed by a `SpatialGrid` reader;
+    /// 0 means no `SpatialGrid` is actively tracking this document yet.
+    spatial_pos: std::sync::atomic::AtomicU64,
+}
+
+impl Journal {
+    #[inline]
+    fn push_spatial_mark(&mut self, m: Mark) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let sp = self.spatial_pos.load(Relaxed);
+        if sp == 0 {
+            return;
+        }
+        // Periodically drain marks already consumed, keeping a tail for
+        // concurrent Actor VMs reading via their own cursor.
+        const SPATIAL_DRAIN_THRESHOLD: usize = 16_384;
+        const SPATIAL_TAIL_KEEP: u64 = 8_192;
+        if self.spatial_marks.len() >= SPATIAL_DRAIN_THRESHOLD {
+            let read_at = sp - 1;
+            let drain_to = read_at.saturating_sub(SPATIAL_TAIL_KEEP);
+            if drain_to > self.spatial_base {
+                let n = ((drain_to - self.spatial_base) as usize).min(self.spatial_marks.len());
+                self.spatial_marks.drain(..n);
+                self.spatial_base += n as u64;
+            }
+        }
+        if self.spatial_marks.len() >= mech::JOURNAL_READER_LAG {
+            self.spatial_base += self.spatial_marks.len() as u64 + 1;
+            self.spatial_marks.clear();
+            self.spatial_pos.store(0, Relaxed);
+            return;
+        }
+        self.spatial_marks.push(m);
+    }
+
+    #[inline]
+    fn reset_spatial_marks(&mut self) {
+        self.spatial_base += self.spatial_marks.len() as u64 + 1;
+        self.spatial_marks.clear();
+        self.spatial_pos.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 static NEXT_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2682,6 +2729,9 @@ impl Document {
                 styles: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
+                spatial_base: 0,
+                spatial_marks: Vec::new(),
+                spatial_pos: std::sync::atomic::AtomicU64::new(0),
             },
             history: Default::default(),
             visual_part_cframes: std::collections::HashMap::new(),
@@ -2816,6 +2866,7 @@ impl Document {
                 marks.push(mark);
             }
         }
+        j.push_spatial_mark(mark);
         if j.marks.len() >= mech::JOURNAL_LIMIT {
             self.reset_general_marks();
             return;
@@ -3026,6 +3077,7 @@ impl Document {
         self.revision += 1;
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
+        self.journal.reset_spatial_marks();
         self.style_revision += 1;
         self.selector_revision += 1;
         self.structure_revision += 1;
@@ -3102,10 +3154,33 @@ impl Document {
                     for slot in &mut j.filtered {
                         push_slot(slot);
                     }
+                    j.push_spatial_mark(m);
                 }
             }
             Mark::Prop(_, name) => {
                 let s = name.as_str();
+                if !pure_gui
+                    && matches!(
+                        s,
+                        "CFrame"
+                            | "Position"
+                            | "Orientation"
+                            | "Rotation"
+                            | "Size"
+                            | "Anchored"
+                            | "CanCollide"
+                            | "CanTouch"
+                            | "Massless"
+                            | "RootPriority"
+                            | "Name"
+                            | "Part0"
+                            | "Part1"
+                            | "Enabled"
+                            | "State"
+                    )
+                {
+                    j.push_spatial_mark(m);
+                }
                 if !pure_gui
                     && j.filtered[0].is_some()
                     && matches!(
@@ -3322,6 +3397,51 @@ impl Document {
         };
         j.graph_pos.store(end + 1, Relaxed);
         out
+    }
+
+    /// Enables spatial-grid mark tracking (if not already active) and returns
+    /// the current sequence number.
+    #[inline]
+    pub fn enable_spatial_journal(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let end = self.journal.spatial_base + self.journal.spatial_marks.len() as u64;
+        let _ = self.journal.spatial_pos.compare_exchange(0, end + 1, Relaxed, Relaxed);
+        end
+    }
+
+    /// Current end sequence number of the filtered spatial-grid journal.
+    #[inline]
+    pub fn spatial_journal_end(&self) -> u64 {
+        self.journal.spatial_base + self.journal.spatial_marks.len() as u64
+    }
+
+    /// Spatial-grid marks from sequence number `pos` on, without mutating the
+    /// document. Returns `None` if `pos` fell behind `spatial_base` (e.g.
+    /// after `mark_all()` or overflow) and the caller must rebuild.
+    #[inline]
+    pub fn spatial_marks_since(&self, pos: u64) -> Option<&[Mark]> {
+        let j = &self.journal;
+        (pos >= j.spatial_base).then(|| {
+            &j.spatial_marks[((pos - j.spatial_base) as usize).min(j.spatial_marks.len())..]
+        })
+    }
+
+    /// Notes that a `SpatialGrid` reader has caught up to `pos`, allowing
+    /// older entries (beyond a tail kept for concurrent Actor VMs) to drain.
+    #[inline]
+    pub fn note_spatial_read(&self, pos: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let target = pos + 1;
+        if target > self.journal.spatial_pos.load(Relaxed) {
+            let _ = self.journal.spatial_pos.fetch_max(target, Relaxed);
+        }
+    }
+
+    /// Whether `r` currently resides in the undo limbo DOM (removed via
+    /// `Document::remove` / `remove_to_limbo`).
+    #[inline]
+    pub fn in_limbo(&self, r: Ref) -> bool {
+        self.limbo.get_by_ref(r).is_some()
     }
 
     /// Lends a removed instance (and its subtree) from the undo limbo back

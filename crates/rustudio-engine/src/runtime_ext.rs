@@ -3040,6 +3040,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
             n_phys_cfg, n_mesh_id, n_init_size, n_coll_fid,
         ] = NAMES.with(|k| *k);
         let ws = d.workspace();
+        let mut need_prune_dead = false;
         for &mark in &m {
             match mark {
                 doc::Mark::Prop(r, name) => {
@@ -3128,7 +3129,27 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                                 }
                             }
                         }
+                    } else if root_inst.is_none() {
+                        if d.in_limbo(r) {
+                            for node in d.subtree(r) {
+                                if c.index.contains_key(&node) {
+                                    push_touched(node);
+                                }
+                            }
+                        } else {
+                            need_prune_dead = true;
+                        }
                     }
+                }
+            }
+        }
+        if need_prune_dead {
+            if c.terrain.as_ref().is_some_and(|(tr, ..)| !d.exists(*tr)) {
+                c.terrain_valid = false;
+            }
+            for &r in c.index.keys() {
+                if !d.exists(r) {
+                    push_touched(r);
                 }
             }
         }
