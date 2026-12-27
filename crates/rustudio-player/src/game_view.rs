@@ -1290,6 +1290,7 @@ impl Game {
     /// `play_tick`, while guarding against double-consumption when those draw
     /// passes execute later in the same frame.
     pub fn pre_capture_focused_client_input(&mut self, ctx: &egui::Context) {
+        self.note_window_screen_size(ctx.content_rect().size());
         if self.play.is_none() {
             return;
         }
@@ -1298,7 +1299,11 @@ impl Game {
             || egui::Popup::is_any_open(ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
         let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
-        let touch = self.touch_mode();
+        let touch = if self.is_multi_window() {
+            self.client_touch_mode()
+        } else {
+            self.touch_mode()
+        };
         let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
         let allow_mouse = !touch || vm_active;
         let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
@@ -4594,6 +4599,7 @@ impl Game {
         resp: &egui::Response,
         show_gui: bool,
     ) -> bool {
+        self.note_window_screen_size(ctx.content_rect().size());
         // GUIs over the 3D view: ScreenGuis (the player's while playing,
         // StarterGui's while editing), SurfaceGuis and BillboardGuis.
         // Effects share these batches with world GUIs. Clear every frame,
@@ -7040,6 +7046,7 @@ impl Game {
         let rect = ui.available_rect_before_wrap();
         self.viewport_rect = rect;
         let ctx = ui.ctx().clone();
+        self.note_window_screen_size(ctx.content_rect().size());
         rustudio_render::grass_temporal::tick(&mut self.cam, &ctx);
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
@@ -7198,6 +7205,7 @@ impl Game {
         // play_tick and overlapped with Main's UI pass) lands on frame N.
         self.drain_play_clients_for_render(Some(idx));
         let ctx = ui.ctx().clone();
+        self.note_window_screen_size(ctx.content_rect().size());
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let cursor_ready = cursor_focused(&ctx);

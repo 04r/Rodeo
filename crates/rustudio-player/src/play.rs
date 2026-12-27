@@ -10649,7 +10649,7 @@ impl Game {
                 None => Default::default(),
             };
         let touch_input = self.play.as_mut().map(|s| std::mem::take(&mut s.game.touch_input)).unwrap_or_default();
-        let touch_mode = self.touch_mode();
+        let touch_mode = self.client_touch_mode();
         let server_buttons = gui_events.iter()
             .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Click", _)))
             .cloned()

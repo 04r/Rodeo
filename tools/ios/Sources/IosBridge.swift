@@ -2449,6 +2449,10 @@ private final class RustudioIosBridge: NSObject {
         if !pointerHooksInstalled, let root = win.rootViewController?.view {
             pointerHooksInstalled = true
             let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHoverGesture(_:)))
+            // Only accept indirect pointer hover (Magic Keyboard trackpad /
+            // Bluetooth mouse), NOT Apple Pencil hover (`UITouch.TouchType.pencil`),
+            // which would otherwise emit `PM:` and latch `virtual_mouse_active()`.
+            hover.allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
             root.addGestureRecognizer(hover)
 
             let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(handleScrollGesture(_:)))
@@ -2837,8 +2841,28 @@ private final class RustudioIosBridge: NSObject {
     func attachWindowScene(_ windowScene: UIWindowScene, delegate: RustudioSceneDelegate) {
         // If winit already created a window before `willConnectTo`, bind it to
         // the newly connected scene so it renders instead of staying invisible.
-        if delegate.window == nil,
-           let existing = windowScene.windows.first(where: { NSStringFromClass(type(of: $0)) == "WinitUIWindow" }) {
+        guard delegate.window == nil else { return }
+        let isWinitWindow: (UIWindow) -> Bool = {
+            NSStringFromClass(type(of: $0)) == "WinitUIWindow"
+        }
+        var existing = windowScene.windows.first(where: isWinitWindow)
+        if existing == nil {
+            // An orphan `WinitUIWindow` created via `initWithFrame:` before
+            // `connectedScenes` had the scene has `windowScene == nil` and is
+            // absent from `windowScene.windows`. Query `UIApplication.windows`
+            // dynamically to avoid SDK deprecation diagnostics.
+            let sel = Selector(("windows"))
+            if UIApplication.shared.responds(to: sel),
+               let appWindows = UIApplication.shared.perform(sel)?.takeUnretainedValue() as? [UIWindow]
+            {
+                existing = appWindows.first(where: { isWinitWindow($0) && $0.windowScene == nil })
+                    ?? appWindows.first(where: isWinitWindow)
+            }
+        }
+        if let existing {
+            if existing.windowScene !== windowScene {
+                existing.windowScene = windowScene
+            }
             delegate.window = existing
             existing.makeKeyAndVisible()
         }

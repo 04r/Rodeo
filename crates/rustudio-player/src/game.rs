@@ -99,6 +99,10 @@ pub struct Game {
     pub play_here: Option<Vec3>,
     /// Where the 3D image is: the whole panel, or a simulated device's screen.
     pub viewport_rect: egui::Rect,
+    /// Full OS window / screen size in logical points (`ctx.content_rect().size()`),
+    /// used to determine device orientation when the 3D viewport is a docked
+    /// panel narrower than the full screen (e.g. iPad landscape Desktop UI).
+    pub window_screen_size: Option<[f32; 2]>,
     /// Real device safe-area insets `[left, top, right, bottom]` in logical
     /// points (e.g. iOS Dynamic Island / notch & home bar on mobile web/Android).
     /// Used when `device` (the desktop Device Simulator) is `None`.
@@ -267,6 +271,31 @@ pub struct Game {
     pub show_wireframe: bool,
     #[cfg(test)]
     pub(crate) force_native_touch: bool,
+    #[cfg(test)]
+    pub(crate) force_hardware_keyboard: bool,
+}
+
+#[cfg(not(test))]
+static LAST_WINDOW_SCREEN_SIZE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(test))]
+fn store_window_screen_size(size: [f32; 2]) {
+    if size[0].is_finite() && size[1].is_finite() && size[0] > 0.0 && size[1] > 0.0 {
+        let packed = ((size[0].to_bits() as u64) << 32) | (size[1].to_bits() as u64);
+        LAST_WINDOW_SCREEN_SIZE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(test))]
+fn load_window_screen_size() -> Option<[f32; 2]> {
+    let packed = LAST_WINDOW_SCREEN_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    let w = f32::from_bits((packed >> 32) as u32);
+    let h = f32::from_bits(packed as u32);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w, h])
 }
 
 #[cfg(test)]
@@ -328,8 +357,21 @@ impl Game {
         }
     }
 
-    /// True when running on a real touch device (mobile web / Android) without
-    /// the desktop Device Simulator active.
+    /// Records the full OS window / screen size in logical points so
+    /// `device_input()` can determine screen orientation even when the 3D
+    /// viewport is narrowed by docked Desktop UI panels (or stepped on a
+    /// background Play worker thread).
+    pub fn note_window_screen_size(&mut self, size: egui::Vec2) {
+        if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
+            let s = [size.x, size.y];
+            self.window_screen_size = Some(s);
+            #[cfg(not(test))]
+            store_window_screen_size(s);
+        }
+    }
+
+    /// True when running on a real touch device (mobile web / Android / iOS)
+    /// without the desktop Device Simulator active.
     pub fn native_touch_mode(&self) -> bool {
         #[cfg(test)]
         if self.device.is_none() && self.force_native_touch {
@@ -342,10 +384,9 @@ impl Game {
         {
             return false;
         }
-        #[cfg(target_os = "ios")]
-        if rustudio_core::ios_ffi::has_hardware_keyboard() {
-            return false;
-        }
+        // Keep touch mode active on iOS/iPadOS even when a Smart Keyboard /
+        // Magic Keyboard is attached so real finger touches (camera drag,
+        // thumbstick, jump) continue working alongside hardware WASD.
         self.device.is_none()
             && (cfg!(any(target_os = "android", target_os = "ios"))
                 || (cfg!(target_arch = "wasm32")
@@ -365,19 +406,43 @@ impl Game {
                 let w = self.viewport_rect.width().max(1.0);
                 let h = self.viewport_rect.height().max(1.0);
                 let safe = self.active_native_safe_insets(self.viewport_rect);
+                #[cfg(not(test))]
+                let win_size = self.window_screen_size.or_else(load_window_screen_size);
+                #[cfg(test)]
+                let win_size = self.window_screen_size;
+                // On a tablet in landscape Desktop UI, docked sidebars
+                // (Explorer + Properties) can make the center 3D panel taller
+                // than wide (`h > w`). Check the actual window/screen
+                // orientation so `PlayerGui.CurrentScreenOrientation` does not
+                // flip to Portrait and expand Roblox's DynamicThumbstick to
+                // 100% width across the right-side camera drag zone.
+                let portrait = match win_size {
+                    Some([sw, sh]) if !rustudio_core::rustudio_settings::mobile_ui() => {
+                        sh > sw && h > w
+                    }
+                    Some([sw, sh]) => sh > sw,
+                    None => h > w,
+                };
+                #[cfg(test)]
+                let hw_keyboard = self.force_hardware_keyboard;
+                #[cfg(all(not(test), target_os = "ios"))]
+                let hw_keyboard = rustudio_core::ios_ffi::has_hardware_keyboard();
+                #[cfg(all(not(test), not(target_os = "ios")))]
+                let hw_keyboard = false;
+                let [disp_w, disp_h] = win_size.unwrap_or([w, h]);
                 rustudio_engine::runtime::ext::DeviceInput {
                     flags: InputFlags {
                         touch: true,
-                        keyboard: false,
+                        keyboard: hw_keyboard,
                         mouse: false,
                         gamepad: false,
                         ten_foot: false,
                         preferred: Preferred::Touch,
                     },
-                    portrait: h > w,
+                    portrait,
                     screen: [w, h],
                     safe,
-                    display_size: if w.min(h) < 600.0 {
+                    display_size: if disp_w.min(disp_h) < 600.0 {
                         DisplaySize::Small
                     } else {
                         DisplaySize::Medium
@@ -560,6 +625,7 @@ impl Game {
             cursor_log: Vec::new(),
             play_here: None,
             viewport_rect: egui::Rect::NOTHING,
+            window_screen_size: None,
             native_safe_insets: [0.0; 4],
             device: None,
             view_panel: egui::Rect::NOTHING,
@@ -646,6 +712,8 @@ impl Game {
             show_wireframe: false,
             #[cfg(test)]
             force_native_touch: false,
+            #[cfg(test)]
+            force_hardware_keyboard: false,
         }
     }
 }
@@ -1582,6 +1650,63 @@ mod native_safe_inset_tests {
         let d1 = g.device_input();
         assert!(d1.flip);
         assert!(d1.flags.keyboard && d1.flags.mouse);
+        assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
+    }
+
+    #[test]
+    fn ipad_landscape_desktop_ui_docked_panel_stays_landscape_in_device_input() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui_guard = rustudio_core::rustudio_settings::override_ui_mode_for_thread(
+            Some(false),
+            Some(true),
+        );
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        // Landscape iPad screen with docked Explorer + Properties sidebars
+        // leaving a narrow tall center 3D viewport (h > w).
+        g.note_window_screen_size(egui::vec2(1180.0, 820.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::pos2(320.0, 80.0), egui::vec2(540.0, 620.0));
+
+        let dev = g.device_input();
+        assert!(
+            !dev.portrait,
+            "landscape iPad in Desktop UI must not flip to portrait when docked sidebars narrow the 3D panel"
+        );
+        assert_eq!(dev.display_size, rustudio_core::devices::DisplaySize::Medium);
+        assert_eq!(dev.screen, [540.0, 620.0]);
+
+        // Rotating the iPad itself to portrait with a tall 3D panel reports portrait.
+        g.note_window_screen_size(egui::vec2(820.0, 1180.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::pos2(160.0, 80.0), egui::vec2(500.0, 700.0));
+        assert!(g.device_input().portrait);
+
+        // Portrait iPad in Mobile UI reports portrait from the screen orientation.
+        let _mobile_guard = rustudio_core::rustudio_settings::override_ui_mode_for_thread(
+            Some(true),
+            Some(true),
+        );
+        assert!(g.device_input().portrait);
+    }
+
+    #[test]
+    fn hardware_keyboard_coexists_with_native_touch_mode() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        g.force_hardware_keyboard = true;
+        g.note_window_screen_size(egui::vec2(1180.0, 820.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 820.0));
+
+        assert!(g.native_touch_mode());
+        let d0 = g.device_input();
+        assert!(d0.flags.touch, "touch must stay enabled when a hardware keyboard is attached");
+        assert!(d0.flags.keyboard, "hardware keyboard must be reported alongside touch");
+        assert!(!d0.flags.mouse);
+        assert_eq!(d0.flags.preferred, rustudio_core::devices::Preferred::Touch);
+
+        g.input_flip = InputFlip::Key;
+        let d1 = g.device_input();
+        assert!(d1.flags.touch && d1.flags.keyboard && d1.flags.mouse);
         assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
     }
 
