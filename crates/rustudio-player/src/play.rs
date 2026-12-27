@@ -7518,6 +7518,13 @@ impl Game {
             }
         }
         for r in &parts {
+            // Only the character's own body parts become collidable on death:
+            // Accessory/Hat handles (including full-body 3D layered clothing),
+            // Tool parts, and external carried parts keep their CanCollide so
+            // they never turn into giant solid shells that jam a ragdoll.
+            if !Self::is_character_body_part(&self.doc, model, *r) {
+                continue;
+            }
             // (With BreakJointsOnDeath off, the root part keeps its own
             // CanCollide: in Studio an R6 root's stays false while its limbs'
             // turn true. With it on, both turn true.)
@@ -7573,6 +7580,28 @@ impl Game {
                 self.player_name()
             ));
         }
+    }
+
+    /// True when `part` is one of `model`'s own body parts (descended from
+    /// `model` without passing through an `Accoutrement` or `Tool`).
+    fn is_character_body_part(doc: &Document, model: Ref, part: Ref) -> bool {
+        let mut cur = match doc.dom.get_by_ref(part) {
+            Some(i) => i.parent(),
+            None => return false,
+        };
+        while cur.is_some() {
+            if cur == model {
+                return true;
+            }
+            let Some(inst) = doc.dom.get_by_ref(cur) else {
+                return false;
+            };
+            if doc::is_a(&inst.class, "Accoutrement") || doc::is_a(&inst.class, "Tool") {
+                return false;
+            }
+            cur = inst.parent();
+        }
+        false
     }
 
     /// The order a death breaks `joints` (the model's, in its tree order):
@@ -7716,6 +7745,11 @@ impl Game {
                     .map(|i| i.referent())
                     .collect();
                 for r in &parts {
+                    if !Self::is_character_body_part(&self.doc, model, *r)
+                        || self.doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "HumanoidRootPart")
+                    {
+                        continue;
+                    }
                     if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
                         inst.properties.insert(ustr("CanCollide"), Variant::Bool(true));
                     }
@@ -7778,6 +7812,9 @@ impl Game {
             self.record(RepOp::Prop(b, "Enabled".into()));
         }
         for r in &parts {
+            if !Self::is_character_body_part(&self.doc, model, *r) {
+                continue;
+            }
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
                 inst.properties.insert(ustr("CanCollide"), Variant::Bool(true));
             }

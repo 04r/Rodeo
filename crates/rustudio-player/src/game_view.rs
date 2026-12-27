@@ -1963,17 +1963,39 @@ impl Game {
         }
         // A layered garment is drawn by a body part: what redraws the
         // garment (its SurfaceAppearance's Color, say) redraws that part.
-        let drawers: Vec<Ref> = fresh
-            .iter()
-            .filter(|r| rustudio_render::wrap::is_layered_handle(&self.doc, **r))
-            .filter_map(|r| {
-                let model = self.doc.dom.get_by_ref(*r).and_then(|h| self.doc.dom.get_by_ref(h.parent())).map(|a| a.parent())?;
-                match rustudio_render::wrap::fitted(&self.doc, model) {
-                    rustudio_render::wrap::Lookup::Ready(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
-                    _ => None,
+        // If a newly added garment's background cage fit is still Pending,
+        // keep the handle in `draw_cache.waiting` so `wrap_gen` wakes it up
+        // once fitting finishes and triggers both drawing and motion_deps
+        // refresh on the owning body part.
+        let mut drawers: Vec<Ref> = Vec::new();
+        let mut newly_ready_owners: Vec<Ref> = Vec::new();
+        for r in &fresh {
+            if !rustudio_render::wrap::is_layered_handle(&self.doc, *r) {
+                continue;
+            }
+            let Some(model) = self
+                .doc
+                .dom
+                .get_by_ref(*r)
+                .and_then(|h| self.doc.dom.get_by_ref(h.parent()))
+                .map(|a| a.parent())
+            else {
+                continue;
+            };
+            match rustudio_render::wrap::fitted(&self.doc, model) {
+                rustudio_render::wrap::Lookup::Ready(fit) => {
+                    if let Some(owner) = fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner) {
+                        drawers.push(owner);
+                        newly_ready_owners.push(owner);
+                    }
                 }
-            })
-            .collect();
+                rustudio_render::wrap::Lookup::Pending => {
+                    draw_cache.waiting.insert(*r);
+                    draw_cache.wait_ids.remove(r);
+                }
+                _ => {}
+            }
+        }
         redo("count: sd_redo_drawers", drawers.len());
         fresh.extend(drawers);
         // At most a budget's worth a frame (characters and their meshes,
@@ -1991,7 +2013,7 @@ impl Game {
         draw_cache.follow(&waiting_turn, scene, renderer);
         redo("count: sd_queued", queued.len());
         drop(queue_scope);
-        let mut refresh_skin_deps: Vec<Ref> = Vec::new();
+        let mut refresh_skin_deps: Vec<Ref> = newly_ready_owners;
         let mut updated_draw_bounds: Vec<(Ref, Vec3, Vec3)> = Vec::new();
         let started = rustudio_core::time::Instant::now();
         let mut todo = queued.into_iter();
@@ -3164,7 +3186,9 @@ impl Game {
                 match rustudio_render::wrap::fitted(&self.doc, model) {
                     rustudio_render::wrap::Lookup::Ready(fit) => {
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
+                        let mut drew_garment = false;
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
+                            drew_garment = true;
                             let Some(palette) = rustudio_render::wrap::garment_palette(&self.doc, gm) else { continue };
                             let corners = gm.base.positions.len();
                             let slot_key = gm.handle;
@@ -3327,6 +3351,9 @@ impl Game {
                                 }
                             }
                             extra.push(g);
+                        }
+                        if drew_garment && sp.motion_deps.is_empty() {
+                            refresh_skin_deps.push(r);
                         }
                     }
                     rustudio_render::wrap::Lookup::Pending => waiting = true,

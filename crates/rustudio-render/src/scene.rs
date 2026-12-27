@@ -2794,19 +2794,41 @@ fn affects_parent_draw(class: &str) -> bool {
         self.index.get(&r).map(|&i| &self.parts[i])
     }
 
-    /// Recomputes a MeshPart's skinning dependencies after its skinned mesh
-    /// base has been parsed (so BasePart / Bone deps are registered in
-    /// `owners`, and in `motion_owners`: they move its drawing, as
-    /// `motion_deps` built with the part).
+    /// Recomputes a MeshPart's skinning and layered-garment motion dependencies
+    /// after its skinned mesh base has been parsed or a fitted layered garment
+    /// arrives (so BasePart / Bone / sibling WrapTarget deps are registered in
+    /// `owners` and `motion_owners`: they move its drawing, as `motion_deps`
+    /// built with the part).
     pub fn refresh_skin_deps(&mut self, doc: &Document, r: Ref) {
         let Some(&i) = self.index.get(&r) else { return };
         let mesh_id = self.parts[i].mesh_asset.as_ref().map(|a| a.id.as_str());
-        let skin_deps = crate::skin::deps_of(doc, r, mesh_id);
+        let mut skin_deps = crate::skin::deps_of(doc, r, mesh_id);
+        let has_skin = !skin_deps.is_empty();
+        if let Some(inst) = doc.dom.get_by_ref(r) {
+            if inst.class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
+                if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
+                    for c in m.children() {
+                        if *c != r
+                            && doc.dom.get_by_ref(*c).is_some_and(|child| {
+                                child
+                                    .children()
+                                    .iter()
+                                    .any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))
+                            })
+                        {
+                            skin_deps.push(*c);
+                        }
+                    }
+                }
+            }
+        }
         if skin_deps.is_empty() {
             return;
         }
         let p = &mut self.parts[i];
-        p.skinned = true;
+        if has_skin {
+            p.skinned = true;
+        }
         for d in skin_deps {
             for (deps, owners) in [(&mut p.deps, &mut self.owners), (&mut p.motion_deps, &mut self.motion_owners)] {
                 if !deps.contains(&d) {

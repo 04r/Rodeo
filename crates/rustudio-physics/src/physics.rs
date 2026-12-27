@@ -512,14 +512,16 @@ pub fn root_weight(doc: &Document, r: Ref) -> f32 {
 }
 
 /// A part's claim to be its assembly's root, in Studio's order: Anchored,
-/// then not Massless, then RootPriority, then `root_weight`.
-fn root_claim(doc: &Document, r: Ref) -> ((bool, bool, i32), f32) {
+/// then not Massless (character Accessory Handles weigh nothing and never
+/// outrank body parts), then RootPriority, then `root_weight`.
+fn root_claim(doc: &Document, r: Ref) -> ((bool, bool, bool, i32), f32) {
     let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
-    let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
-    ((anchored, !massless, root_priority(doc, r)), root_weight(doc, r))
+    let acc_handle = accessory_handle_on_character(doc, r);
+    let massless = acc_handle || matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
+    ((anchored, !acc_handle, !massless, root_priority(doc, r)), root_weight(doc, r))
 }
 
-fn claim_cmp(a: &((bool, bool, i32), f32), b: &((bool, bool, i32), f32)) -> std::cmp::Ordering {
+fn claim_cmp(a: &((bool, bool, bool, i32), f32), b: &((bool, bool, bool, i32), f32)) -> std::cmp::Ordering {
     a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
 }
 
@@ -3420,14 +3422,16 @@ impl Physics {
             }
             return;
         }
-        // Studio assembly root priority: Anchored > non-Massless > RootPriority > `root_weight`.
+        // Studio assembly root priority: Anchored > non-Accessory-Handle > non-Massless > RootPriority > `root_weight`.
         let root = *group
             .iter()
             .max_by(|a, b| {
                 let sa = &info[*a].1;
                 let sb = &info[*b].1;
-                (sa.anchored, !sa.massless, sa.root_priority)
-                    .cmp(&(sb.anchored, !sb.massless, sb.root_priority))
+                let ha = accessory_handle_on_character(doc, **a);
+                let hb = accessory_handle_on_character(doc, **b);
+                (sa.anchored, !ha, !(sa.massless || ha), sa.root_priority)
+                    .cmp(&(sb.anchored, !hb, !(sb.massless || hb), sb.root_priority))
                     .then_with(|| root_weight(doc, **a).total_cmp(&root_weight(doc, **b)))
             })
             .expect("non-empty assembly");
@@ -12858,6 +12862,34 @@ mod tests {
         run(&mut p, &mut doc, 30);
         let y = xform_of(&doc, head).unwrap().pos.y;
         assert!(y < 18.0, "the head and its hat fell from 20 to {y}");
+    }
+
+    #[test]
+    fn large_accessory_handle_does_not_outrank_character_body_part_as_assembly_root() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let torso = doc.dom.insert(
+            model,
+            part("UpperTorso", Vec3::new(0.0, 20.0, 0.0), false)
+                .with_property("Size", Vector3::new(2.0, 2.0, 1.0)),
+        );
+        let acc = doc.dom.insert(model, InstanceBuilder::new("Accessory").with_name("Coat"));
+        let handle = doc.dom.insert(
+            acc,
+            part("Handle", Vec3::new(0.0, 20.0, 0.0), false)
+                .with_property("Size", Vector3::new(4.0, 5.0, 2.0))
+                .with_property("CanCollide", false),
+        );
+        doc.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(handle)),
+        );
+        let roots = mechanism_roots(&doc, &[vec![torso, handle]], &[]);
+        assert_eq!(roots, vec![torso], "UpperTorso must remain assembly root over large Accessory Handle");
     }
 
     #[test]
