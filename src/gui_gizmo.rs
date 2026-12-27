@@ -1887,9 +1887,10 @@ impl Editor {
                     .unwrap_or_else(rustudio_core::rustudio_settings::mobile_ui);
                 #[cfg(not(test))]
                 let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
-                let touch_drag_nav = cfg!(any(target_os = "android", target_os = "ios"))
-                    || mobile_on
-                    || rustudio_core::rustudio_settings::touch_device();
+                let touch_drag_nav = !gui_precise_pointer()
+                    && (cfg!(any(target_os = "android", target_os = "ios"))
+                        || mobile_on
+                        || rustudio_core::rustudio_settings::touch_device());
                 if !ctrl && !shift && self.game.doc.selection.len() == 1 && selected.len() == 1 {
                     if let Some(hit) = self.screen_gui_at(p_screen).filter(|&r| {
                         hit_selected == Some(r)

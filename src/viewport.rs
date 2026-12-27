@@ -3333,8 +3333,29 @@ impl Editor {
                         || self.mobile_ui.altitude_zone_rect.contains(p)
                         || vm_rect.is_some_and(|r| r.contains(p))
                 }));
+        let customizing = self.mobile_ui.customize_mode || self.mobile_ui.desktop_fly_customize;
+        // 2D ScreenGui editing takes priority over 3D native plugins (such as
+        // an open Animation Editor / Clip Editor+ panel, even when idle with no
+        // rig attached), while still yielding to active terrain brush strokes.
+        let gui_gizmo_took = self.gui_gizmo_input(
+            &ctx,
+            rect,
+            &resp,
+            pointer,
+            customizing
+                || in_game
+                || press_taken
+                || self.terrain_ed.stroke_active()
+                || modal_pick
+                || self.tool == Tool::Lock,
+        );
         let mut plugin_resp = resp.clone();
-        if plugin_on_pad || over_ui_layer {
+        if plugin_on_pad
+            || over_ui_layer
+            || gui_gizmo_took
+            || self.gui_gizmo.is_dragging()
+            || self.gui_gizmo.is_editing_text()
+        {
             plugin_resp.sense = Sense::hover();
         }
 
@@ -3344,6 +3365,9 @@ impl Editor {
         // reset reach the rig without changing Alt-click selection.
         let native_plugin_dragging = !in_game
             && !anim_showcase
+            && !gui_gizmo_took
+            && !self.gui_gizmo.is_dragging()
+            && !self.gui_gizmo.is_editing_text()
             && (!alt || (resp.hovered()
                 && !ctx.input(|i| i.pointer.any_down())
                 && crate::anim_editor::shortcuts::reset_pressed(&ctx)
@@ -3355,6 +3379,9 @@ impl Editor {
         // The Terrain Editor's brush has the left button while one is picked
         // (and an already-started stroke stays owned even if Alt is pressed mid-stroke).
         let terrain_brushing = !native_plugin_blocked
+            && !gui_gizmo_took
+            && !self.gui_gizmo.is_dragging()
+            && !self.gui_gizmo.is_editing_text()
             && !in_game
             && (!alt || self.terrain_ed.stroke_active())
             && !modal_pick
@@ -3382,14 +3409,6 @@ impl Editor {
             }
         }
         // -------------------------------------------------- select & gizmo
-        let customizing = self.mobile_ui.customize_mode || self.mobile_ui.desktop_fly_customize;
-        let gui_gizmo_took = self.gui_gizmo_input(
-            &ctx,
-            rect,
-            &resp,
-            pointer,
-            customizing || in_game || press_taken || brushing || modal_pick || self.tool == Tool::Lock,
-        );
         let box_select_active = touch_look_mode && self.mobile_ui.box_select_mode;
 
         // Multi-touch gizmo routing: allows pressing 2 gizmos at once (e.g.
