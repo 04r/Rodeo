@@ -40,6 +40,7 @@ pub mod gui;
 pub mod font_enum;
 pub mod gui_modal;
 pub mod mouse_lock;
+pub mod opus;
 pub mod ltypes;
 pub mod replicate;
 mod replicate_streaming;

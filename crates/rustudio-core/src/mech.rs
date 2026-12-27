@@ -1770,3 +1770,13 @@ pub const SELECTION_SPHERE_OUTLINE_SHELL: f32 = 1.0;
 /// Half-width (in studs) of each 3D border bar on SurfaceSelection face outlines (full bar width = 0.4).
 pub const SURFACE_SELECTION_BORDER_THICKNESS: f32 = 0.2;
 
+// Voice chat (rustudio's own, between its players). Estimates unless noted.
+/// Opus bits per second of one voice: wideband speech, clear at this rate.
+pub const VOICE_BITRATE: i32 = 32_000;
+/// How hard the Opus encoder tries, 0 to 10.
+pub const VOICE_COMPLEXITY: i32 = 5;
+/// The packet loss the encoder prepares for, in percent.
+pub const VOICE_EXPECTED_LOSS_PERCENT: i32 = 5;
+/// Largest Opus packet (20 ms) a speaker sends; a longer one is refused.
+/// Twice the size of an average packet, and small enough for one datagram.
+pub const VOICE_MAX_PACKET_BYTES: usize = 240;

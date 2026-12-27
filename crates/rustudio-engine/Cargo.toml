@@ -40,6 +40,8 @@ rustudio-account = { path = "../rustudio-account" }
 # gui.rs hinted_ellipsis: TextTruncate's ellipsis advances by its hinted
 # width (the skrifa epaint already shapes and draws with).
 skrifa = { version = "0.44", default-features = false, features = ["std", "autohint_shaping"] }
+# opus.rs: voice chat packets and .opus files (Rust only: builds for every target).
+opus-pure = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
