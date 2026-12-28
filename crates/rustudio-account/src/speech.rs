@@ -33,7 +33,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Refused(m) | Failure::Unavailable(m) => f.write_str(m),
-            Failure::Limited(_) => f.write_str("Roblox is limiting requests (HTTP 429)"),
+            Failure::Limited(_) => f.write_str("Roblox is limiting requests"),
         }
     }
 }
@@ -51,6 +51,45 @@ mod requests {
 
     use super::{Failure, Speech};
     use crate::{Endpoints, Session};
+
+    /// The names of each service's number codes, by number. The two lists
+    /// differ. Estimate: the services don't document their numbers.
+    const GENERATE: &[&str] = &[
+        "NoError",
+        "NullInput",
+        "InvalidText",
+        "InvalidVoiceId",
+        "InvalidUser",
+        "InvalidCodec",
+        "TooLong",
+        "PitchTooLow",
+        "PitchTooHigh",
+        "SpeedTooSlow",
+        "SpeedTooHigh",
+        "FilteredText",
+        "FilteredAudio",
+        "ModelServerError",
+        "TextFilterServerError",
+        "RequestContextError",
+        "AssetPublishError",
+        "NotEnoughQuota",
+    ];
+    const TRANSCRIBE: &[&str] = &[
+        "NoError",
+        "NullInput",
+        "InvalidUser",
+        "InvalidCodec",
+        "TooLong",
+        "FilteredText",
+        "ModelServerError",
+        "TextFilterServerError",
+        "RequestContextError",
+        "NotEnoughQuota",
+        "InvalidUniverse",
+        "Illegible",
+        "InvalidToken",
+        "FeatureNotAvailable",
+    ];
 
     /// A number as short as its f32 is written (0.1, not 0.10000000149).
     fn short(n: f32) -> Value {
@@ -72,7 +111,7 @@ mod requests {
             "autoLocalize": speech.auto_localize,
             "universeId": universe(universe_id),
         });
-        let reply = post(session, &format!("{}/text-to-speech-service/v1/generate-audio", ep.apis), &body, timeout)?;
+        let reply = post(session, &format!("{}/text-to-speech-service/v1/generate-audio", ep.apis), GENERATE, &body, timeout)?;
         let audio = reply["audio"].as_str().filter(|a| !a.is_empty()).ok_or_else(|| Failure::Unavailable("the answer has no audio".into()))?;
         STANDARD.decode(audio).map_err(|_| Failure::Unavailable("the answer's audio can't be read".into()))
     }
@@ -84,11 +123,11 @@ mod requests {
             "universeId": universe(universe_id),
             "userId": session.profile.id,
         });
-        let reply = post(session, &format!("{}/speech-to-text-service/v1/transcribe-audio", ep.apis), &body, timeout)?;
+        let reply = post(session, &format!("{}/speech-to-text-service/v1/transcribe-audio", ep.apis), TRANSCRIBE, &body, timeout)?;
         Ok(reply["text"].as_str().unwrap_or_default().trim().to_string())
     }
 
-    fn post(session: &Session, url: &str, body: &Value, timeout: Duration) -> Result<Value, Failure> {
+    fn post(session: &Session, url: &str, names: &[&str], body: &Value, timeout: Duration) -> Result<Value, Failure> {
         if !session.may_reach(url) {
             return Err(Failure::Refused("not a Roblox address".into()));
         }
@@ -103,7 +142,7 @@ mod requests {
         match (status, code, reply) {
             (200..=299, None, Some(reply)) => Ok(reply),
             (200..=299, None, None) => Err(Failure::Unavailable("the answer can't be read".into())),
-            (_, Some(code), _) => Err(by_code(code)),
+            (_, Some(code), _) => Err(by_code(&code, names)),
             (401, ..) => Err(Failure::Refused("Roblox did not accept the session (HTTP 401)".into())),
             (400..=499, ..) => Err(Failure::Refused(format!("Roblox refused the request (HTTP {status})"))),
             _ => Err(Failure::Unavailable(format!("HTTP {status}"))),
@@ -120,20 +159,32 @@ mod requests {
         (!matches!(code.as_str(), "" | "0" | "NoError")).then_some(code)
     }
 
-    fn by_code(code: String) -> Failure {
-        if code == "NotEnoughQuota" {
+    /// What the answer's error means, its number looked up in `names`.
+    fn by_code(code: &str, names: &[&str]) -> Failure {
+        let known = code.parse::<usize>().ok().and_then(|n| names.get(n).copied());
+        let name = known.unwrap_or(code);
+        let error = known.map_or_else(|| format!("error {code}"), |name| format!("error {code} ({name})"));
+        if name == "NotEnoughQuota" {
             return Failure::Limited(None);
         }
         // (the service's own trouble may pass; the rest is about what was sent)
-        if code.contains("ServerError") || code == "RequestContextError" {
-            return Failure::Unavailable(format!("error {code}"));
+        if name.contains("ServerError") || name == "RequestContextError" {
+            return Failure::Unavailable(error);
         }
-        Failure::Refused(match code.as_str() {
-            "FilteredText" | "FilteredAudio" => "the text filter refused it".into(),
-            "TooLong" => "it is too long".into(),
-            "InvalidVoiceId" => "there is no such VoiceId".into(),
-            _ => format!("error {code}"),
-        })
+        let why = match name {
+            "FilteredText" | "FilteredAudio" => "the text filter refused it",
+            "TooLong" => "it is too long",
+            "InvalidVoiceId" => "there is no such VoiceId",
+            "InvalidUser" if names == TRANSCRIBE => {
+                return Failure::Refused(format!("Roblox refused it for this account or place: {error}. Unpublished places are refused in Studio too."));
+            }
+            "InvalidUser" => "Roblox refused it for this account or place",
+            "InvalidUniverse" => "Roblox does not accept this experience: it has to be published, with Enable Microphone on in its settings",
+            "Illegible" => "no words could be made out",
+            "FeatureNotAvailable" => "Roblox does not offer it here",
+            _ => return Failure::Refused(error),
+        };
+        Failure::Refused(format!("{why}: {error}"))
     }
 }
 
@@ -180,7 +231,7 @@ mod tests {
     #[test]
     fn failures_are_told_apart() {
         let cases = [
-            (200, r#"{"errorCode":"FilteredText"}"#, Failure::Refused("the text filter refused it".into())),
+            (200, r#"{"errorCode":"FilteredText"}"#, Failure::Refused("the text filter refused it: error FilteredText".into())),
             (200, r#"{"errorCode":"ModelServerError"}"#, Failure::Unavailable("error ModelServerError".into())),
             (429, "", Failure::Limited(Some(9))),
             (500, "oops", Failure::Unavailable("HTTP 500".into())),
@@ -191,6 +242,23 @@ mod tests {
             assert_eq!(generate(&session(), &Endpoints::mock(&server.base), &hello(), 1, WAIT), Err(want));
             assert_eq!(server.requests().len(), 1, "{status}: sent again");
         }
+    }
+
+    #[test]
+    fn number_codes_are_read_per_service() {
+        let answer = |code: u32| {
+            let server = MockServer::start(Arc::new(move |_| MockReply::json(200, &format!(r#"{{"errorCode":{code}}}"#)))).unwrap();
+            let (s, ep) = (session(), Endpoints::mock(&server.base));
+            (generate(&s, &ep, &hello(), 1, WAIT).unwrap_err(), transcribe(&s, &ep, b"OggS", 1, WAIT).unwrap_err())
+        };
+        let refused = |f: &Failure, name: &str| matches!(f, Failure::Refused(m) if m.contains(name));
+        let (spoken, heard) = answer(2);
+        assert!(refused(&spoken, "error 2 (InvalidText)") && refused(&heard, "error 2 (InvalidUser)"), "{spoken} / {heard}");
+        let (spoken, heard) = answer(9);
+        assert!(refused(&spoken, "error 9 (SpeedTooSlow)") && heard == Failure::Limited(None), "{spoken} / {heard}");
+        assert_eq!(answer(17), (Failure::Limited(None), Failure::Refused("error 17".into())));
+        assert_eq!(answer(13).0, Failure::Unavailable("error 13 (ModelServerError)".into()));
+        assert_eq!(answer(6).1, Failure::Unavailable("error 6 (ModelServerError)".into()));
     }
 
     #[test]
