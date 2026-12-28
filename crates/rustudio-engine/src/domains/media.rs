@@ -154,7 +154,7 @@ const CLAMPS: &[(&str, &str, f32, f32)] = &[
     ("AudioTremolo", "Shape", 0.0, 1.0),
     ("AudioTremolo", "Skew", -1.0, 1.0),
     ("AudioTremolo", "Square", 0.0, 1.0),
-    ("AudioFader", "Volume", 0.0, 3.0),
+    ("AudioFader", "Volume", 0.0, 10.0),
     ("AudioLimiter", "MaxLevel", -12.0, 0.0),
     ("AudioLimiter", "Release", 0.001, 1.0),
     ("AudioTextToSpeech", "Pitch", -12.0, 12.0),
@@ -418,6 +418,9 @@ struct PlayerState {
     pos: f64,
     playing: bool,
     reset_next: bool,
+    /// What TimePosition reads until the next frame: the end, inside Ended and
+    /// Looped (measured in Studio).
+    shown: Option<f64>,
     failed: bool,
     /// Stop(atTime) falls in the block being rendered: how many of its
     /// frames still play.
@@ -944,7 +947,7 @@ fn start_load(id: &str, eager: bool) -> Got {
             pcm_store(id, pcm.clone());
             return Got::Ready(pcm);
         }
-        return Got::Failed(format!("{id}: not in loaded web Studio bundle"));
+        return Got::Failed("Temp read failed.".into());
     }
     if let Some(path) = rustudio_core::assets::resolve(id, None) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -961,6 +964,9 @@ fn start_load(id: &str, eager: bool) -> Got {
     if let Some(pcm) = builtin_sound_pcm(id) {
         pcm_store(id, pcm.clone());
         return Got::Ready(pcm);
+    }
+    if id.starts_with("rbxasset://") {
+        return Got::Failed("Temp read failed.".into());
     }
     Got::Failed("Invalid Asset identifier or not found".into())
 }
@@ -1246,7 +1252,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 "IsPlaying" => Value::Boolean(p.is_some_and(|p| p.playing)),
                 "IsReady" => Value::Boolean(p.is_some_and(|p| p.pcm.is_some())),
                 "TimeLength" => Value::Number(p.and_then(|p| p.pcm.as_ref()).map_or(0.0, |x| x.len_secs())),
-                _ => Value::Number(p.map_or(0.0, |p| p.pos)),
+                _ => Value::Number(p.map_or(0.0, |p| p.shown.unwrap_or(p.pos))),
             })
         }
         ("AudioAnalyzer", "RmsLevel" | "PeakLevel") => {
@@ -1312,14 +1318,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     // Studio's clamps.
     if let Some((_, _, lo, hi)) = CLAMPS.iter().find(|(c, p, _, _)| *c == class && *p == key) {
         if let Some(n) = crate::ltypes::num(value) {
-            if matches!(class, "VideoFrame" | "Sound" | "SoundGroup") && n.is_nan() {
+            // (NaN leaves the old value: measured in Studio)
+            if n.is_nan() {
                 return Ok(true);
             }
-            let c = if class == "AudioPlayer" && matches!(key, "Volume" | "PlaybackSpeed") && n.is_nan() {
-                1.0
-            } else {
-                (n as f32).clamp(*lo, *hi)
-            };
+            let c = (n as f32).clamp(*lo, *hi);
             let Some((canon, dt, ro)) = prop_desc(class, key) else { return Ok(false) };
             if ro {
                 return Ok(false);
@@ -1357,8 +1360,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             set_asset(lua, r, canon, uri_of(&v))?;
             Ok(true)
         }
-        // Studio's observed behaviour: an error says that it isn't enabled, and
-        // the parent's position still counts. (that the value is kept: estimate)
+        // Studio's observed behaviour: the value is kept and signals, an error
+        // says that it isn't enabled, and the parent's position still counts.
         ("AudioEmitter" | "AudioListener", "PositionType") => {
             let Some((canon, rbx_reflection::DataType::Enum(kind), _)) = prop_desc(class, key) else { return Ok(false) };
             let new = lua_to_variant(key, value, VariantType::Enum, Some(kind.as_ref()), None)?;
@@ -1569,10 +1572,10 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
                 w.fire(r, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
                 w.fire(r, "Changed:Connected", vec![]);
             }
-            validate(lua, r, true)?;
+            validate(lua, r, true, true)?;
             sync_wire_rewired(lua, r, old_conn)?;
         } else {
-            validate(lua, r, false)?;
+            validate(lua, r, false, false)?;
             media(lua)?.later_connected.push(r);
         }
         let mut w = world(lua)?;
@@ -1622,8 +1625,9 @@ fn ends_are(d: &Document, w: Ref, seen: &(Option<Ref>, String, Option<Ref>, Stri
 
 /// Decides whether a wire may connect (Studio checks this when one of its
 /// four properties is set). `loud`: the checks against the connected graph
-/// run and errors print (a property write); quiet = discovered wire.
-fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
+/// run (a property write); quiet = discovered wire. `says`: errors print; a
+/// wire filled in before it has a Parent says nothing (measured in Studio).
+fn validate(lua: &Lua, wire: Ref, loud: bool, says: bool) -> mlua::Result<()> {
     let (msg, valid, on_source, on_target) = {
         let w = world(lua)?;
         let d = w.d();
@@ -1654,7 +1658,8 @@ fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
                     (None, false, false, false)
                 } else if !souts.contains(&sn.as_str()) {
                     let m = (wire_in && loud).then(|| {
-                        format!("Invalid Wire Connection: \"{}\" has no \"{sn}\" output pin.", name_of(d, s))
+                        let pins = if souts.is_empty() { "output pins".into() } else { format!("\"{sn}\" output pin") };
+                        format!("Invalid Wire Connection: \"{}\" has no {pins}.", name_of(d, s))
                     });
                     (m, false, false, false)
                 } else if !tins.contains(&tn.as_str()) {
@@ -1695,7 +1700,7 @@ fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
             }
         }
     };
-    if let Some(m) = msg {
+    if let Some(m) = msg.filter(|_| says) {
         world(lua)?.output.push((Level::Error, m));
     }
     let seen = wire_ends(world(lua)?.d(), wire);
@@ -2025,7 +2030,7 @@ pub fn on_parent_changed(
         let old_rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
         let wv = inst_value(lua, wire)?;
         if !old_in_dm && new_in_dm {
-            validate(lua, wire, true)?;
+            validate(lua, wire, true, false)?;
             let (now, new_ends, on_src, on_tgt, no_ends, nil_end) = {
                 let w = world(lua)?;
                 let d = w.d();
@@ -2156,7 +2161,7 @@ pub fn on_parent_changed(
             rec.ends = None;
             m.graph_rev += 1;
         } else if !old_in_dm && new_in_dm {
-            validate(lua, wire, false)?;
+            validate(lua, wire, false, false)?;
             let now = media(lua)?.wires.get(&wire).is_some_and(|r| r.valid && r.on_source && r.on_target);
             let new_ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
             {
@@ -2357,7 +2362,7 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
         to_check
     };
     for w in fresh {
-        validate(lua, w, false)?;
+        validate(lua, w, false, false)?;
     }
     Ok(())
 }
@@ -2488,6 +2493,7 @@ fn seek(lua: &Lua, r: Ref, n: f64) -> mlua::Result<()> {
         let old = p.pos;
         p.pos = if p.playing { n.max(0.0) } else { n };
         p.reset_next = false;
+        p.shown = None;
         old
     });
     if let Some(old) = old {
@@ -2641,7 +2647,8 @@ fn finish_load(lua: &Lua, r: Ref, got: Got) -> mlua::Result<()> {
                 p.loading = None;
                 p.asset.clone()
             };
-            world(lua)?.output.push((Level::Warn, format!("Failed to load sound {id}: {e}")));
+            let level = if id.starts_with("rbxasset://") { Level::Error } else { Level::Warn };
+            world(lua)?.output.push((level, format!("Failed to load sound {id}: {e}")));
         }
     }
     Ok(())
@@ -2811,6 +2818,9 @@ fn waveform_waits(lua: &Lua, v: Value) -> mlua::Result<bool> {
 }
 
 fn waveform(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    if !in_dm(world(lua)?.d(), r) {
+        return Err(rt_err("GetWaveformAsync cannot be called on AudioPlayers that are not in a DataModel"));
+    }
     ensure_player(lua, r)?;
     let pcm = media(lua)?.players.get(&r).and_then(|p| p.pcm.clone());
     waveform_table(lua, pcm, args)
@@ -3236,7 +3246,7 @@ fn stream_chans(d: &Document, r: Ref) -> usize {
 
 /// Frames a stream node's ring buffer holds.
 fn stream_capacity(d: &Document, r: Ref) -> usize {
-    dsp::window_samples(pe(d, r, "WindowSize", 0))
+    dsp::window_samples(pe(d, r, "WindowSize", 1))
 }
 
 /// Argument 1: an array of buffers, exactly one per channel of Layout.
@@ -3471,7 +3481,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         };
         for (wr, stale) in todo {
             if stale {
-                validate(lua, wr, false)?;
+                validate(lua, wr, false, false)?;
             }
             sync_wire(lua, wr)?;
         }
@@ -3814,6 +3824,7 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 gone.push(r);
                 continue;
             }
+            p.shown = None;
             if p.reset_next {
                 p.reset_next = false;
                 p.pos = 0.0;
@@ -3835,10 +3846,12 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 while p.pos >= lr.1 && wraps < 64 {
                     p.pos -= span;
                     wraps += 1;
+                    p.shown = Some(lr.1);
                     looped.push(r);
                 }
             } else if p.pos >= play.1 {
                 p.pos = 0.0;
+                p.shown = Some(play.1);
                 p.playing = false;
                 p.reset_next = false;
                 ended.push(r);
@@ -4310,8 +4323,8 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
             media(lua)?.acoustics.muffle(em, li, &mut mono[0]);
             if p.send > 0.0 {
                 let to = sent.get_or_insert_with(|| vec![0.0; ctx.n]);
-                // (a room carries sound farther than the open air)
-                let g = open.sqrt() * p.send;
+                // (a room rings with what reaches the listener)
+                let g = open * p.send;
                 for (o, s) in to.iter_mut().zip(&mono[0]) {
                     *o += s * g;
                 }
@@ -4541,7 +4554,7 @@ mod asset_tests {
         let at = |s: &str| out.iter().position(|l| l == s).unwrap();
         assert!(at("wiring W true Output Link R") < at("wiring R true Input Link W"), "{out:?}");
         assert!(at("wired 1 true 1 true") < at("wiring W false Output Link R"), "{out:?}");
-        assert!(out.iter().any(|l| l.contains("has no \"Output\" output pin")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("has no output pins.")), "{out:?}");
     }
 
     /// A writer wired into a rendered graph carries what was written: an
@@ -4589,6 +4602,7 @@ mod asset_tests {
         let out = run_for(
             r#"
             local wr = Instance.new("AudioStreamWriter")
+            wr.WindowSize = Enum.AudioWindowSize.Small
             wr.Parent = workspace
             local rd = Instance.new("AudioStreamReader")
             rd.Parent = workspace
@@ -4685,7 +4699,7 @@ mod asset_tests {
             c.Changed:Connect(function(what) print("changed", what) end)
             c.Ended:Connect(function()
                 n += 1
-                print("ended", n, c.IsPlaying)
+                print("ended", n, c.IsPlaying, c.TimePosition == c.TimeLength)
                 c:Destroy()
             end)
         "#,
@@ -4694,7 +4708,7 @@ mod asset_tests {
         // (the template's own load takes a frame; the clone shares it and is
         // ready as it comes in: REE audio_player "parented: ready false",
         // "with a Sound holding it: ready true")
-        for want in ["template false 0", "clone false 0", "parented true 0.1 true", "changed IsPlaying", "ended 1 false"] {
+        for want in ["template false 0", "clone false 0", "parented true 0.1 true", "changed IsPlaying", "ended 1 false true"] {
             assert!(out.iter().any(|l| l == want), "{want:?} not in {out:?}");
         }
         assert!(!out.iter().any(|l| l.starts_with("ended 2") || l == "signal"), "{out:?}");

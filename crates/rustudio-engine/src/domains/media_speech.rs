@@ -243,7 +243,7 @@ pub fn seek(lua: &Lua, r: Ref, pos: f64) -> mlua::Result<()> {
     if pos.is_nan() {
         return Ok(());
     }
-    with_voice(lua, r, |v| v.player.pos = pos.max(0.0))
+    with_voice(lua, r, |v| v.player.pos = if v.player.playing { pos.max(0.0) } else { pos })
 }
 
 /// LoadAsync yields until the speech is there or failed.
@@ -362,7 +362,7 @@ fn advance_voice(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<()> {
     let (pos, wraps, ended) = with_voice(lua, r, |v| {
         let len = v.player.pcm.as_ref().map_or(0.0, |p| p.len_secs()).max(1e-6);
         let p = &mut v.player;
-        p.pos += dt * speed;
+        p.pos = p.pos.max(0.0) + dt * speed;
         let mut wraps = 0;
         let ended = p.pos >= len && !looping;
         if ended {

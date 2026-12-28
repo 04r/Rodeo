@@ -9,7 +9,7 @@
 //! OcclusionEnabled, DiffractionEnabled and ReverbEnabled are kept but change
 //! nothing, which matches Studio's observed behaviour.
 //! BaseParts take part by AudioCanCollide: walls by their density and
-//! thickness, a room by its materials' AcousticAbsorption.
+//! thickness, a room's by their Material, and only with CanCollide on.
 //!
 //! The rays are cast on the game thread, at most ACOUSTIC_RAYS_PER_FRAME a
 //! frame, the longest waiting first, and what they find is approached
@@ -37,7 +37,8 @@ pub(super) struct Path {
     pub hz: f32,
     /// Where it seems to come from: the emitter, or an edge it bends around.
     pub from: Vec3,
-    /// How much of the emitter the listener's reverb gets.
+    /// How much of the emitter rings in the listener's room: all of it, or
+    /// nothing while a wall is between them.
     pub send: f32,
 }
 
@@ -53,12 +54,22 @@ struct Pair {
     low: f32,
 }
 
+/// Where a ray from the listener ends on a wall.
+#[derive(Clone, Copy)]
+struct Wall {
+    far: f32,
+    /// Of the angle between the ray and the wall's normal.
+    cos: f32,
+    /// What its material takes of the sound.
+    takes: f32,
+}
+
 /// What a listener's surroundings do to sound.
 struct Room {
     at: Vec3,
     traced_at: f64,
-    /// By direction: (distance, absorption) of the wall there, None for air.
-    walls: [Option<(f32, f32)>; mech::ACOUSTIC_ROOM_RAYS],
+    /// By direction, None for air.
+    walls: [Option<Wall>; mech::ACOUSTIC_ROOM_RAYS],
     next: usize,
     measured: usize,
     decay: f32,
@@ -75,6 +86,12 @@ pub(super) struct Acoustics {
 impl Acoustics {
     pub fn path(&self, em: Ref, li: Ref) -> Option<Path> {
         self.pairs.get(&(em, li)).map(|p| p.now)
+    }
+
+    /// How long ago each path was traced.
+    #[cfg(test)]
+    pub fn ages(&self, now: f64) -> Vec<f64> {
+        self.pairs.values().map(|p| now - p.traced_at).collect()
     }
 
     #[cfg(test)]
@@ -123,6 +140,8 @@ impl dsp::Params for RoomParams {
             "DecayTime" => self.decay,
             "DryLevel" => -200.0,
             "WetLevel" => 0.0,
+            // (Studio's rooms keep their high pitches about as long)
+            "DecayRatio" => 1.0,
             _ => default_f("AudioReverb", k),
         }
     }
@@ -165,7 +184,7 @@ struct Rays<'a> {
 }
 
 impl Rays<'_> {
-    fn cast(&mut self, from: Vec3, to: Vec3, skip: &[Ref]) -> mlua::Result<Option<(Ref, Vec3, f32)>> {
+    fn cast(&mut self, from: Vec3, to: Vec3, skip: &[Ref]) -> mlua::Result<Option<ext::SoundHit>> {
         self.left = self.left.saturating_sub(1);
         ext::sound_ray(self.lua, from, to - from, skip)
     }
@@ -177,8 +196,13 @@ impl Rays<'_> {
         Ok(self.cast(a, past(a), skip)?.is_none() && self.cast(b, past(b), skip)?.is_none())
     }
 
-    fn absorbs(&self, r: Ref) -> mlua::Result<f32> {
-        Ok(rustudio_physics::physics::phys_props(world(self.lua)?.d(), r).acoustic_absorption.clamp(0.0, 1.0))
+    /// The wall of a room in the direction `way`.
+    fn wall(&mut self, ears: Vec3, way: Vec3, own: Ref) -> mlua::Result<Option<Wall>> {
+        self.left = self.left.saturating_sub(1);
+        let Some((part, _, normal, far)) = ext::room_ray(self.lua, ears, way * mech::ACOUSTIC_ROOM_REACH, own)? else { return Ok(None) };
+        let material = rustudio_core::doc::enum_item_name("Material", pe(world(self.lua)?.d(), part, "Material", 256));
+        let takes = mech::acoustic_room_takes(material.as_deref().unwrap_or_default());
+        Ok(Some(Wall { far, cos: way.dot(normal).abs().max(0.05), takes }))
     }
 
     /// The mass (density times studs) of the walls straight between `from` and
@@ -187,7 +211,7 @@ impl Rays<'_> {
         let step = (to - from).normalize_or_zero() * 0.01;
         let (mut at, mut mass, mut first) = (from, 0.0, None);
         for _ in 0..mech::ACOUSTIC_WALLS {
-            let Some((wall, hit, _)) = self.cast(at, to, skip)? else { break };
+            let Some((wall, hit, ..)) = self.cast(at, to, skip)? else { break };
             first = first.or(Some(hit));
             // (from inside, a ray leaves a part without meeting it)
             at = hit + step;
@@ -203,13 +227,18 @@ impl Rays<'_> {
 
     fn cast_at(&mut self, from: Vec3, to: Vec3, wall: Ref) -> mlua::Result<Option<Vec3>> {
         self.left = self.left.saturating_sub(1);
-        Ok(ext::sound_ray_at(self.lua, from, to - from, wall)?.map(|(_, at, _)| at))
+        Ok(ext::sound_ray_at(self.lua, from, to - from, wall)?.map(|(_, at, ..)| at))
     }
 }
 
 /// Rays one pair needs at most: three for each wall, and two sides of the
 /// first one searched for a way around.
 const PAIR_RAYS: usize = 3 * mech::ACOUSTIC_WALLS + 2 * 2 * (mech::ACOUSTIC_DETOUR_RADII.len() + mech::ACOUSTIC_DETOUR_HALVINGS);
+
+/// Directions of a room looked in at a time, and how many rooms get a turn a
+/// frame: what is left is enough to trace a pair, however many listen.
+const ROOM_TURN: usize = 8;
+const ROOMS_PER_FRAME: usize = (mech::ACOUSTIC_RAYS_PER_FRAME - PAIR_RAYS) / ROOM_TURN;
 
 /// Traces what is due and moves every path a frame on. `dt`: the frame.
 pub(super) fn step(lua: &Lua, lists: &NodeLists, dt: f64) -> mlua::Result<()> {
@@ -279,15 +308,15 @@ fn trace(lua: &Lua, a: &mut Acoustics, wanted: &[Wanted]) -> mlua::Result<()> {
     a.pairs.retain(|k, _| live.contains(k));
     a.rooms.retain(|l, _| wanted.iter().any(|(_, (li, ..))| li == l));
     let mut rays = Rays { lua, left: mech::ACOUSTIC_RAYS_PER_FRAME };
-    // Rooms first: a few directions of each a frame.
-    for (_, (li, ears, own)) in wanted {
-        if rays.left > mech::ACOUSTIC_RAYS_PER_FRAME / 2 {
-            let room = a.rooms.entry(*li).or_insert_with(|| Room::new(*ears));
-            if room.traced_at < now {
-                room.traced_at = now;
-                room.look(&mut rays, *ears, *own)?;
-            }
-        }
+    // Rooms first, the longest waiting of them. (`wanted` goes by listener)
+    let mut rooms: Vec<(Ref, Vec3, Ref)> = wanted.iter().map(|w| w.1).collect();
+    rooms.dedup_by_key(|l| l.0);
+    let looked_at = |a: &Acoustics, li: Ref| a.rooms.get(&li).map_or(f64::NEG_INFINITY, |r| r.traced_at);
+    rooms.sort_by(|x, y| looked_at(a, x.0).total_cmp(&looked_at(a, y.0)));
+    for (li, ears, own) in rooms.into_iter().take(ROOMS_PER_FRAME) {
+        let room = a.rooms.entry(li).or_insert_with(|| Room::new(ears));
+        room.traced_at = now;
+        room.look(&mut rays, ears, own)?;
     }
     let mut due: Vec<&Wanted> = wanted.iter().collect();
     let age = |a: &Acoustics, w: &Wanted| a.pairs.get(&(w.0 .0, w.1 .0)).map_or(f64::INFINITY, |p| now - p.traced_at);
@@ -343,7 +372,7 @@ impl Pair {
             }
             None => self.detour = None,
         }
-        self.goal = Path { gain, hz, from, send: gain.sqrt() };
+        self.goal = Path { gain, hz, from, send: if wall.is_some() { 0.0 } else { 1.0 } };
         Ok(())
     }
 
@@ -414,15 +443,15 @@ impl Room {
             measured: 0,
             decay: mech::ACOUSTIC_ROOM_DECAY[0],
             wet: 0.0,
-            fx: dsp::Reverb::new(),
+            fx: dsp::Reverb::tail_only(),
         }
     }
 
-    /// Measures the next eight directions and what the room is by now.
+    /// Looks in the next few directions, and what the room is by now.
     fn look(&mut self, rays: &mut Rays, ears: Vec3, own: Ref) -> mlua::Result<()> {
         self.at = ears;
         let count = mech::ACOUSTIC_ROOM_RAYS;
-        for _ in 0..8 {
+        for _ in 0..ROOM_TURN {
             // Directions spread evenly over the sphere (golden angle), taken
             // eleven apart so each eight look all around.
             let i = self.next * 11 % count;
@@ -431,11 +460,7 @@ impl Room {
             let y = 1.0 - 2.0 * (i as f32 + 0.5) / count as f32;
             let (s, c) = (i as f32 * 2.399_963).sin_cos();
             let way = Vec3::new(c, 0.0, s) * (1.0 - y * y).sqrt() + Vec3::Y * y;
-            let hit = rays.cast(ears, ears + way * mech::ACOUSTIC_ROOM_REACH, &[own])?;
-            self.walls[i] = match hit {
-                Some((wall, _, far)) => Some((far, rays.absorbs(wall)?)),
-                None => None,
-            };
+            self.walls[i] = rays.wall(ears, way, own)?;
         }
         let (decay, wet) = room_of(&self.walls, self.measured);
         let k = 0.2;
@@ -445,21 +470,26 @@ impl Room {
     }
 }
 
-/// (reverb time, wet gain) of surroundings, by Sabine: a room's reverb is as
-/// long as its walls are far apart and as little as they, and the open air,
-/// take. Few directions measured yet count little.
-fn room_of(walls: &[Option<(f32, f32)>], measured: usize) -> (f32, f32) {
-    let hits: Vec<(f32, f32)> = walls.iter().flatten().copied().collect();
-    if hits.is_empty() {
+/// (reverb time, wet gain) of surroundings. As in Sabine's formula the time
+/// goes by the room's volume over its wall surface, here from how far and how
+/// steeply the rays meet the walls, and by what walls and openings take.
+fn room_of(walls: &[Option<Wall>], measured: usize) -> (f32, f32) {
+    let (mut hits, mut volume, mut surface, mut taken) = (0.0, 0.0, 0.0, 0.0);
+    for w in walls.iter().flatten() {
+        let area = w.far * w.far / w.cos;
+        hits += 1.0;
+        volume += w.far.powi(3) / 3.0;
+        surface += area;
+        taken += area * w.takes;
+    }
+    if hits == 0.0 {
         return (mech::ACOUSTIC_ROOM_DECAY[0], 0.0);
     }
-    let n = hits.len() as f32;
-    let closed = (n / measured.max(1) as f32).min(1.0);
-    let far = hits.iter().map(|h| h.0).sum::<f32>() / n * 0.28;
-    let soft = hits.iter().map(|h| h.1).sum::<f32>() / n;
-    let taken = (1.0 - closed) + closed * soft.max(0.02);
-    // (0.161 V / (S a), with V / S about a third of the mean distance)
-    let decay = 0.161 * far / 3.0 / taken * 4.0;
-    let wet = dsp::db(mech::ACOUSTIC_ROOM_WET_DB) * closed * closed * (1.0 - soft);
-    (decay.clamp(mech::ACOUSTIC_ROOM_DECAY[0], mech::ACOUSTIC_ROOM_DECAY[1]), wet)
+    let closed = (hits / measured.max(1) as f32).min(1.0);
+    let takes = closed * taken / surface.max(1e-6) + (1.0 - closed) * mech::ACOUSTIC_ROOM_OPEN_TAKES;
+    let [least, most] = mech::ACOUSTIC_ROOM_DECAY;
+    let decay = (mech::ACOUSTIC_ROOM_SECS * volume / surface.max(1e-6) / takes).clamp(least, most);
+    let level = dsp::db(mech::ACOUSTIC_ROOM_WET_DB) * closed * closed * (1.0 - takes).max(0.0).powf(mech::ACOUSTIC_ROOM_TAKES_POWER);
+    // (each ear gets half of the sound's power)
+    (decay, level * (0.5 / dsp::tail_power(decay)).sqrt())
 }

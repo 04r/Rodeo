@@ -460,29 +460,178 @@ fn sound_comes_around_an_edge() {
     assert!((blocked[1] / blocked[0] - 1.0).abs() < 0.02, "straight through: {blocked:?}");
 }
 
-/// A closed hard room rings after the sound, a soft one less, the open air
-/// not at all.
-#[test]
-fn a_room_echoes() {
-    let after = |code: &str| {
-        let rt = simulated(code);
-        listen(&rt, 60);
-        run(&rt, "p:Stop()");
-        listen(&rt, 6);
-        listen(&rt, 3).first().map_or(0.0, |c| rms(c))
+/// How loud steady noise is heard (dB), and how fast it falls once it stopped
+/// (dB a second).
+fn rings(code: &str) -> (f32, f32) {
+    let mut seed = 1u32;
+    let noise = |_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / (1u32 << 23) as f32 * 0.3 - 0.3
     };
-    let room = |material: &str| {
+    let chans = vec![(0..48000 * 5).map(noise).collect()];
+    let rt = simulated(code);
+    pcm_store("rbxassetid://9900014007", Arc::new(Pcm { rate: 48000, chans }));
+    run(&rt, r#"p.Asset = "rbxassetid://9900014007" p:Play()"#);
+    listen(&rt, 120);
+    let level = |frames: usize| listen(&rt, frames).first().map_or(-200.0, |c| 20.0 * rms(c).max(1e-10).log10());
+    let loud = level(60);
+    run(&rt, "p:Stop()");
+    listen(&rt, 6);
+    let first = level(6);
+    listen(&rt, 6);
+    (loud, (first - level(6)) / 0.2)
+}
+
+/// Rooms of 40 x 24 x 40 studs, heard from 10 studs, against Studio 0.751: how
+/// much louder than the open air, and seconds to fall 60 dB. Of a wall only its
+/// material counts, and only with CanCollide on.
+#[test]
+fn rooms_ring_as_measured() {
+    const NEAR: &str = "em.Parent.Position = Vector3.new(0, 50, -10)";
+    let room = |material: &str, more: &str| {
         format!(
-            r#"for _, side in {{ Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }} do
+            r#"{NEAR}
+            local size = Vector3.new(48, 32, 48)
+            for _, side in {{ Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }} do
                 for _, sign in {{ -1, 1 }} do
-                    node("Part", {{ Anchored = true, Material = Enum.Material.{material},
-                        Size = Vector3.one * 62 - side * 60, Position = Vector3.new(0, 50, -10) + side * sign * 30 }})
+                    local w = node("Part", {{ Anchored = true, Material = Enum.Material.{material},
+                        Size = size - side * (size:Dot(side) - 4),
+                        Position = Vector3.new(0, 50, -5) + side * sign * (size:Dot(side) / 2 - 2) }})
+                    {more}
                 end
             end"#
         )
     };
-    let (hard, soft, open) = (after(&room("Concrete")), after(&room("Snow")), after(""));
-    assert!(hard > 1e-3 && soft < hard * 0.3 && open == 0.0, "concrete {hard}, snow {soft}, air {open}");
+    let air = rings(NEAR).0;
+    let custom = "w.CustomPhysicalProperties = PhysicalProperties.new(1, 0.3, 0.5)";
+    for (material, more, louder, seconds) in [("Concrete", custom, 1.2, 2.6), ("Wood", "", 0.9, 0.8)] {
+        let (loud, falls) = rings(&room(material, more));
+        assert!((loud - air - louder).abs() < 0.6, "{material}: {} dB louder", loud - air);
+        assert!((60.0 / falls / seconds - 1.0).abs() < 0.3, "{material}: {} s", 60.0 / falls);
+    }
+    let ghost = rings(&room("Concrete", "w.CanCollide = false")).0;
+    assert!((ghost - air).abs() < 0.1, "no room: {}", ghost - air);
+}
+
+/// Every listener's paths are traced and kept fresh, also when there are more
+/// rooms than a frame's rays can look at.
+#[test]
+fn many_listeners_are_all_traced() {
+    let rt = simulated("wall(Vector3.new(40, 40, 1)) for i = 1, 5 do ear:Clone().Parent = at(i * 4, 50, 0) end");
+    for _ in 0..60 {
+        rt.step(DT);
+        let cast = ext::SOUND_RAYS.replace(0);
+        assert!(cast <= rustudio_core::mech::ACOUSTIC_RAYS_PER_FRAME, "{cast}");
+    }
+    let now = world(&rt.lua).unwrap().time;
+    let ages = media(&rt.lua).unwrap().acoustics.ages(now);
+    assert_eq!(ages.len(), 6);
+    assert!(ages.iter().all(|a| *a < 0.5), "{ages:?}");
+}
+
+/// AudioCompressor's level is the mean square added up over the channels, so
+/// a tone in stereo is 3 dB more to it (levels measured in Studio 0.751).
+#[test]
+fn a_compressor_follows_the_power_of_all_channels() {
+    let top = 10f32.powf(-30.0 / 20.0) * std::f32::consts::SQRT_2;
+    let tone: Vec<f32> = (0..48000 * 5).map(|i| top * (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin()).collect();
+    let level = |chans: Vec<Vec<f32>>| {
+        pcm_store("rbxassetid://9900014008", Arc::new(Pcm { rate: 48000, chans }));
+        let rt = client(
+            r#"
+            fx = node("AudioCompressor", { Threshold = -40, Ratio = 4 })
+            an = node("AudioAnalyzer")
+            p = node("AudioPlayer", { Asset = "rbxassetid://9900014008", Looping = true })
+            wire(p, fx)
+            wire(fx, an)
+            p:Play()
+            "#,
+        );
+        listen(&rt, 90);
+        20.0 * rt.lua.load("return an.RmsLevel").eval::<f32>().unwrap().log10()
+    };
+    for (n, want) in [(1, -40.5), (2, -39.7)] {
+        let got = level(vec![tone.clone(); n]);
+        assert!((got - want).abs() < 0.3, "{n} channels: {got} dB, Studio {want}");
+    }
+}
+
+/// How AudioCompressor takes hold and lets go: a Sidechain at -30 dB over
+/// Threshold -40, Ratio 10, Attack 0.5, Release 1 (measured in Studio 0.751).
+#[test]
+fn a_compressor_moves_as_measured() {
+    struct Of;
+    impl dsp::Params for Of {
+        fn f(&self, k: &str) -> f32 {
+            match k {
+                "Threshold" => -40.0,
+                "Ratio" => 10.0,
+                "Attack" => 0.5,
+                "Release" => 1.0,
+                _ => 0.0,
+            }
+        }
+        fn b(&self, _: &str) -> bool {
+            false
+        }
+        fn range(&self, _: &str) -> (f32, f32) {
+            (0.0, 0.0)
+        }
+        fn e(&self, _: &str) -> u32 {
+            0
+        }
+    }
+    let top = 10f32.powf(-30.0 / 20.0) * std::f32::consts::SQRT_2;
+    let mut fx = dsp::Fx::new("AudioCompressor").unwrap();
+    // How much quieter each 0.1 s is.
+    let mut lost = |side: f32| {
+        let tone = (0..4800).map(|i| side * top * (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin()).collect();
+        let mut x: Buf = vec![vec![1.0; 4800]; 2];
+        fx.process(&Of, &mut x, Some(&vec![tone]));
+        -20.0 * rms(&x[0]).log10()
+    };
+    let on: Vec<f32> = (0..16).map(|_| lost(1.0)).collect();
+    let off: Vec<f32> = (0..12).map(|_| lost(0.0)).collect();
+    for (got, want) in [(on[1], 1.7), (on[2], 5.4), (on[4], 7.9), (on[9], 9.7), (off[3], 9.0), (off[7], 6.0), (off[11], 2.5)] {
+        assert!((got - want).abs() < 1.0, "{got} dB, Studio {want}: {on:?} {off:?}");
+    }
+}
+
+/// Limits, defaults and errors as in Studio 0.751.
+#[test]
+fn numbers_and_errors_are_studios() {
+    let rt = client(
+        r#"
+        local f = node("AudioFader", { Volume = 12 })
+        assert(f.Volume == 10)
+        f.Volume = 0/0
+        assert(f.Volume == 10)
+        local p = node("AudioPlayer", { Volume = 2 })
+        p.Volume = 0/0
+        assert(p.Volume == 2)
+        assert(Instance.new("AudioRecorder").Layout == Enum.AudioChannelLayout.Stereo)
+        assert(Instance.new("AudioStreamWriter").WindowSize == Enum.AudioWindowSize.Medium)
+        local early = Instance.new("Wire")
+        early.SourceInstance, early.TargetInstance = node("AudioDeviceOutput", { Name = "Early" }), f
+        early.Parent = workspace
+        assert(not early.Connected)
+        local late = node("Wire")
+        late.TargetInstance, late.SourceInstance = f, node("AudioDeviceOutput", { Name = "Late" })
+        task.spawn(function()
+            local lone = Instance.new("AudioPlayer")
+            print(pcall(lone.GetWaveformAsync, lone, NumberRange.new(0, 1), 8))
+        end)
+        node("AudioPlayer", { Asset = "rbxasset://sounds/there_is_no_such_sound.mp3" })
+        "#,
+    );
+    listen(&rt, 20);
+    let w = world(&rt.lua).unwrap();
+    let said = |text: &str| w.output.iter().filter(|(_, l)| l.contains(text)).count();
+    assert_eq!(said("\"Early\""), 0, "{:?}", w.output);
+    assert_eq!(said("Invalid Wire Connection: \"Late\" has no output pins."), 1, "{:?}", w.output);
+    assert_eq!(said("GetWaveformAsync cannot be called on AudioPlayers that are not in a DataModel"), 1, "{:?}", w.output);
+    let missing = "there_is_no_such_sound.mp3: Temp read failed.";
+    assert!(w.output.iter().any(|(l, t)| *l == Level::Error && t.contains(missing)), "{:?}", w.output);
 }
 
 /// However many emitters are simulated, a frame casts only its share of

@@ -542,7 +542,7 @@ pub enum Fx {
     Chorus { d: Delay, phase: f32 },
     Flanger { d: Delay, phase: f32 },
     Echo { d: Delay, cur: f32, left: usize },
-    Compressor { env: f32 },
+    Compressor { env: [f32; 2] },
     Limiter { env: f32 },
     Gate { env: f32, open: bool, g: f32 },
     Equalizer { low: Chain, high: Chain, key: [f32; 2] },
@@ -560,7 +560,7 @@ impl Fx {
             "AudioChorus" => Fx::Chorus { d: Delay::new((RATE * 0.1) as usize), phase: 0.0 },
             "AudioFlanger" => Fx::Flanger { d: Delay::new((RATE * 0.03) as usize), phase: 0.0 },
             "AudioEcho" => Fx::Echo { d: Delay::new((RATE * 5.0) as usize + 4), cur: -1.0, left: 0 },
-            "AudioCompressor" => Fx::Compressor { env: 0.0 },
+            "AudioCompressor" => Fx::Compressor { env: [0.0; 2] },
             "AudioLimiter" => Fx::Limiter { env: 0.0 },
             "AudioGate" => Fx::Gate { env: 0.0, open: false, g: 0.0 },
             "AudioEqualizer" => Fx::Equalizer { low: Chain::default(), high: Chain::default(), key: [-1.0; 2] },
@@ -587,6 +587,10 @@ impl Fx {
     pub fn process(&mut self, p: &dyn Params, x: &mut Buf, side: Option<&Buf>) {
         if p.b("Bypass") {
             return;
+        }
+        // (these put out stereo also when fed mono: measured in Studio)
+        if x.len() == 1 && matches!(self, Fx::Echo { .. } | Fx::Compressor { .. } | Fx::Gate { .. }) {
+            *x = convert(x, 2);
         }
         let n = x.first().map_or(0, |c| c.len());
         let ch = x.len();
@@ -661,18 +665,24 @@ impl Fx {
                     d.advance();
                 }
             }
+            // Its level is the channels' mean squares added up, hard knee
+            // (measured in Studio), smoothed twice.
             Fx::Compressor { env } => {
                 let (thr, ratio) = (p.f("Threshold"), p.f("Ratio").max(1.0));
-                let atk = (-1.0 / (p.f("Attack").max(1e-4) * RATE)).exp();
-                let rel = (-1.0 / (p.f("Release").max(1e-4) * RATE)).exp();
+                let step = |secs: f32| 1.0 - (-1.0 / (secs * RATE)).exp();
+                let [up, down] = mech::AUDIO_COMPRESSOR_RAMP;
+                let atk = step(p.f("Attack").max(1e-4) / up);
+                let rel = step(p.f("Release").max(1e-4) / down);
                 let makeup = p.f("MakeupGain");
                 let key = side.unwrap_or(x);
                 let mut gains = vec![0f32; n];
                 for (i, g) in gains.iter_mut().enumerate() {
-                    let peak = key.iter().map(|c| c.get(i).map_or(0.0, |s| s.abs())).fold(0.0, f32::max);
-                    let a = if peak > *env { atk } else { rel };
-                    *env = a * *env + (1.0 - a) * peak;
-                    let level = 20.0 * env.max(1e-9).log10();
+                    let mut power: f32 = key.iter().map(|c| c.get(i).map_or(0.0, |s| s * s)).sum();
+                    for e in env.iter_mut() {
+                        *e += if power > *e { atk } else { rel } * (power - *e);
+                        power = *e;
+                    }
+                    let level = 10.0 * power.max(1e-18).log10();
                     let red = (level - thr).max(0.0) * (1.0 - 1.0 / ratio);
                     *g = db(makeup - red);
                 }
@@ -816,8 +826,8 @@ pub fn tremolo_wave(phase: f32, duty: f32, shape: f32, skew: f32, square: f32) -
 
 /// Feedback-delay-network reverb with Studio's AudioReverb parameters:
 /// EarlyDelayTime (pre-delay of the early reflections), LateDelayTime (gap
-/// to the tail), DecayTime (RT60 at ReferenceFrequency), DecayRatio (high
-/// frequency decay relative to that), Density (tail line spread), Diffusion
+/// to the tail), DecayTime (RT60), DecayRatio (the RT60 at ReferenceFrequency
+/// relative to that), Density (tail line spread), Diffusion
 /// (all-pass amount), HighCutFrequency / LowShelfFrequency / LowShelfGain
 /// (tail tone), DryLevel / WetLevel (dB).
 pub struct Reverb {
@@ -831,11 +841,41 @@ pub struct Reverb {
     /// Frames it keeps running without input: the pre-delay and the longest
     /// line after the last sound that went in or came out.
     left: usize,
+    early: f32,
 }
 
 const FDN: [f32; 8] = [0.0297, 0.0371, 0.0411, 0.0437, 0.0533, 0.0617, 0.0719, 0.0797];
 
+/// How much of the input goes into each line of the tail.
+const FDN_IN: f32 = 0.35;
+
+/// The early reflections, over AUDIO_REVERB_EARLY_SECS.
+const EARLY: [f32; 8] = [0.07, 0.19, 0.31, 0.44, 0.58, 0.71, 0.86, 1.0];
+
+/// What a line of `secs` loses per round to fall 60 dB in `decay` seconds.
+fn line_gain(secs: f32, decay: f32) -> f32 {
+    10f32.powf(-3.0 * secs / decay)
+}
+
+/// The tail's level, and its power in each of its two channels, for lines
+/// with these gains fed with power 1.
+fn tail_level(gains: &[f32; FDN.len()]) -> (f32, f32) {
+    let held = gains.iter().map(|g| FDN_IN * FDN_IN / (1.0 - g * g)).sum::<f32>() / 2.0;
+    let level = mech::AUDIO_REVERB_TAIL * held.powf(-mech::AUDIO_REVERB_TAIL_EVENS / 2.0);
+    (level, held * level * level)
+}
+
+/// The power of a tail of `decay` seconds in each of its two channels, fed
+/// with power 1.
+pub fn tail_power(decay: f32) -> f32 {
+    tail_level(&FDN.map(|secs| line_gain(secs, decay))).1
+}
+
 impl Reverb {
+    /// Without early reflections: a room's.
+    pub fn tail_only() -> Self {
+        Reverb { early: 0.0, ..Self::new() }
+    }
     pub fn is_ringing(&self) -> bool {
         self.left > 0
     }
@@ -852,6 +892,7 @@ impl Reverb {
             tone: Chain::default(),
             tone_key: [-1.0; 3],
             left: 0,
+            early: mech::AUDIO_REVERB_EARLY,
         }
     }
     pub fn process(&mut self, p: &dyn Params, x: &mut Buf) {
@@ -874,14 +915,29 @@ impl Reverb {
                 Biquad::rbj("lowshelf", key[1], FRAC_1_SQRT_2, key[2]),
             ]);
         }
-        // High frequencies decay in rt60·ratio: a one-pole damping per line.
-        let ref_f = p.f("ReferenceFrequency").clamp(20.0, 20000.0);
-        let damp_a = (1.0 - ratio) * (1.0 - (-TAU * ref_f / RATE).exp()).min(1.0);
+        let lens: [usize; FDN.len()] =
+            std::array::from_fn(|j| (((self.lines[j].len() - 1) as f32 * (0.55 + 0.45 * density)) as usize).max(1));
+        let gains = lens.map(|len| line_gain(len as f32 / RATE, rt60));
+        let sparse = 1.0 + (mech::AUDIO_REVERB_SPARSE_GAIN - 1.0) * (1.0 - density) / 0.9;
+        let tail = tail_level(&gains).0 * sparse;
+        // ReferenceFrequency decays in rt60·ratio: a one-pole lowpass per line
+        // that takes the rest there.
+        let turn = (TAU * p.f("ReferenceFrequency").clamp(20.0, 20000.0) / RATE).cos();
+        let poles = gains.map(|g| {
+            let left = g.powf(2.0 * (1.0 / ratio - 1.0));
+            if left > 0.9999 {
+                return 0.0;
+            }
+            let b = 1.0 - left * turn;
+            (b - (b * b - (1.0 - left) * (1.0 - left)).max(0.0).sqrt()) / (1.0 - left)
+        });
+        let taps = EARLY.map(|t| (early + t * mech::AUDIO_REVERB_EARLY_SECS * RATE).max(1.0));
+        let each = self.early / (EARLY.len() as f32).sqrt();
         let mut out = silence(2, n);
         for i in 0..n {
             let mono = x.iter().map(|c| c[i]).sum::<f32>() / ch as f32;
             self.pre.write(0, mono);
-            let er = self.pre.read(0, early.max(1.0));
+            let er = if each > 0.0 { taps.iter().map(|t| self.pre.read(0, *t)).sum::<f32>() * each } else { 0.0 };
             let tail_in = self.pre.read(0, (early + late).max(1.0));
             self.pre.advance();
             // Diffusion all-passes.
@@ -894,28 +950,21 @@ impl Reverb {
                 *w = (*w + 1) % buf.len();
                 s = y;
             }
-            let k = FDN.len();
-            let outs: Vec<f32> = (0..k)
-                .map(|j| {
-                    let len = ((self.lines[j].len() - 1) as f32 * (0.55 + 0.45 * density)) as usize;
-                    let r = (self.pos[j] + self.lines[j].len() - len.max(1)) % self.lines[j].len();
-                    self.lines[j][r]
-                })
-                .collect();
-            let sum: f32 = outs.iter().sum::<f32>() * (2.0 / k as f32);
-            for j in 0..k {
-                let len = (self.lines[j].len() - 1) as f32 * (0.55 + 0.45 * density);
-                let g = 10f32.powf(-3.0 * len / RATE / rt60);
+            let outs: [f32; FDN.len()] = std::array::from_fn(|j| {
+                let line = &self.lines[j];
+                line[(self.pos[j] + line.len() - lens[j]) % line.len()]
+            });
+            let sum: f32 = outs.iter().sum::<f32>() * (2.0 / FDN.len() as f32);
+            for j in 0..FDN.len() {
                 // Householder feedback.
-                let fbk = (outs[j] - sum) * g;
-                self.damp[j] += damp_a * (fbk - self.damp[j]);
-                let fbk = fbk - (fbk - self.damp[j]) * (1.0 - ratio);
+                let fbk = (outs[j] - sum) * gains[j];
+                self.damp[j] = fbk + poles[j] * (self.damp[j] - fbk);
                 let w = self.pos[j];
-                self.lines[j][w] = s * 0.35 + fbk;
+                self.lines[j][w] = s * FDN_IN + self.damp[j];
                 self.pos[j] = (w + 1) % self.lines[j].len();
             }
-            let l: f32 = outs.iter().step_by(2).sum::<f32>() * 0.5 + er * 0.3;
-            let r: f32 = outs.iter().skip(1).step_by(2).sum::<f32>() * 0.5 + er * 0.3;
+            let l = outs.iter().step_by(2).sum::<f32>() * tail + er;
+            let r = outs.iter().skip(1).step_by(2).sum::<f32>() * tail + er;
             out[0][i] = l;
             out[1][i] = r;
         }

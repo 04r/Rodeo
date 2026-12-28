@@ -1509,8 +1509,9 @@ pub const AUDIO_DEVICE_RETRY_MAX_SECS: f64 = 8.0; // and at most this long, so h
 // and the way around them are fitted to losses measured in Studio 0.751, 20
 // studs from the source: walls of Wood, Fabric, Glass, Concrete and Metal, 1
 // to 16 studs of Concrete, two walls, a closed box, and ways around up to 10
-// studs longer. Not measured: longer ways, more than two walls, meshes,
-// and Terrain. The rest, rooms included, is an estimate.
+// studs longer. Rooms are fitted to closed boxes of 20 to 300 studs there, one
+// without a roof and a floor alone. Not measured: longer ways, more than two
+// walls, meshes, Terrain, and rooms of odd shapes or mixed materials.
 pub const ACOUSTIC_RAYS_PER_FRAME: usize = 64; // most rays a frame, for all emitters and listeners together (estimated)
 pub const ACOUSTIC_REFRESH_SECS: f64 = 0.05; // how old a pair's path gets before it is traced again (estimated)
 pub const ACOUSTIC_SETTLE_SECS: f32 = 0.08; // how fast the sound follows what was traced (estimated)
@@ -1522,10 +1523,38 @@ pub const ACOUSTIC_DETOUR_LOSS_DB: f32 = 3.0; // a way around that is `d` studs 
 pub const ACOUSTIC_JUDGE_HZ: f32 = 1000.0; // the way through or around that is louder at this pitch is heard (estimated)
 pub const ACOUSTIC_DETOUR_RADII: [f32; 4] = [3.0, 8.0, 18.0, 40.0]; // how far around an obstacle a way past it is looked for, studs (estimated; Studio finds none past a wall of 400 studs)
 pub const ACOUSTIC_DETOUR_HALVINGS: usize = 4; // how often the gap between such a way and the wall is then halved to find its edge (estimated)
-pub const ACOUSTIC_ROOM_RAYS: usize = 32; // directions a listener's room is measured in
-pub const ACOUSTIC_ROOM_REACH: f32 = 250.0; // a wall farther than this is open air, studs
-pub const ACOUSTIC_ROOM_WET_DB: f32 = -9.0; // reverb of a closed room of hard walls against the sound itself
-pub const ACOUSTIC_ROOM_DECAY: [f32; 2] = [0.15, 6.0]; // shortest and longest reverb, seconds
+pub const ACOUSTIC_ROOM_RAYS: usize = 32; // directions a listener's room is probed in (estimated)
+pub const ACOUSTIC_ROOM_REACH: f32 = 300.0; // a wall farther than this is open air, studs (estimated: rooms of 300 studs still ring in Studio)
+pub const ACOUSTIC_ROOM_WET_DB: f32 = -4.0; // a closed room's reverb against the sound itself, before what its walls take (measured)
+pub const ACOUSTIC_ROOM_TAKES_POWER: f32 = 0.75; // walls that take `a` of the sound leave (1 - a)^this of that level (measured, a fit)
+pub const ACOUSTIC_ROOM_SECS: f32 = 0.0451; // seconds to fall 60 dB, times volume over wall surface (studs) over `a` (measured, a fit: mostly within 15 %)
+pub const ACOUSTIC_ROOM_OPEN_TAKES: f32 = 0.5; // what an opening takes (measured, a fit)
+pub const ACOUSTIC_ROOM_DECAY: [f32; 2] = [0.1, 20.0]; // shortest and longest reverb, seconds (measured up to about 20)
+/// What of a room's sound each material takes. Only the material counts:
+/// neither CustomPhysicalProperties nor thickness changes it (measured in
+/// Studio 0.751; below 0.5 good to 10 %, above it to 20 %).
+const ACOUSTIC_ROOM_TAKES: [(&str, f32); 43] = [
+    ("Marble", 0.07), ("ForceField", 0.07), ("Slate", 0.08), ("CeramicTiles", 0.09),
+    ("Concrete", 0.10), ("DiamondPlate", 0.10), ("Metal", 0.12), ("Glass", 0.12), ("Foil", 0.13),
+    ("CorrodedMetal", 0.19), ("Limestone", 0.19), ("Rock", 0.19), ("Salt", 0.19), ("Basalt", 0.24),
+    ("SmoothPlastic", 0.25), ("Granite", 0.25), ("Ice", 0.25), ("Sandstone", 0.25), ("Wood", 0.30),
+    ("WoodPlanks", 0.31), ("Plastic", 0.36), ("ClayRoofTiles", 0.37), ("Neon", 0.38),
+    ("Plaster", 0.38), ("RoofShingles", 0.38), ("Brick", 0.44), ("CrackedLava", 0.44),
+    ("Asphalt", 0.49), ("Pebble", 0.50), ("Cobblestone", 0.57), ("Rubber", 0.65), ("Sand", 0.68),
+    ("Cardboard", 0.70), ("Fabric", 0.81), ("Mud", 0.81), ("Ground", 0.81), ("Pavement", 0.81),
+    ("Glacier", 0.83), ("Grass", 0.83), ("Carpet", 0.89), ("Leather", 0.92), ("LeafyGrass", 0.95),
+    ("Snow", 1.00),
+];
+/// The same by name. Plastic's for one that wasn't measured (estimate).
+pub fn acoustic_room_takes(material: &str) -> f32 {
+    ACOUSTIC_ROOM_TAKES.iter().find(|(m, _)| *m == material).map_or(0.36, |(_, a)| *a)
+}
+pub const AUDIO_COMPRESSOR_RAMP: [f32; 2] = [2.6, 2.8]; // AudioCompressor: its level follows in two equal steps, each with a time constant of Attack / the first while rising and Release / the second while falling (a fit to curves measured in Studio 0.751, mostly within 1 dB)
+pub const AUDIO_REVERB_EARLY: f32 = 0.793; // AudioReverb: level of the early reflections (this and the next four are a fit to levels and decays measured in Studio 0.751: steady levels within about 1 dB, 1.5 with a low DecayRatio or a strong LowShelfGain)
+pub const AUDIO_REVERB_EARLY_SECS: f32 = 0.1; // how long they go on
+pub const AUDIO_REVERB_TAIL: f32 = 0.322; // level of the late tail
+pub const AUDIO_REVERB_TAIL_EVENS: f32 = 0.3; // how much of the power a longer DecayTime adds to the tail is taken back (0 none, 1 all)
+pub const AUDIO_REVERB_SPARSE_GAIN: f32 = 1.7; // the tail at the lowest Density against the highest (in between: not measured)
 pub const WIND_WHISTLE_HZ: [f32; 2] = [420.0, 900.0]; // AudioWindSynthesizer Whistle: the tone's pitch in still air and what 40 studs/s of wind adds (estimated)
 pub const WIND_WHISTLE_Q: f32 = 28.0; // how narrow that tone is (estimated)
 pub const WIND_WHISTLE_GAIN: f32 = 24.0; // brings the narrow band back to the other profiles' loudness (estimated)
@@ -1542,15 +1571,15 @@ pub const SPEECH_BACKOFF_S: f32 = 5.0; // no speech requests for this long after
 pub const SPEECH_BACKOFF_MAX_S: f32 = 120.0; // the longest such pause (estimated)
 pub const SPEECH_REFUSED_KEEP_S: f32 = 30.0; // text the service refused is not sent again for this long (estimated)
 pub const TRANSCRIBE_MAX_CLIP_S: f32 = 10.0; // longest recording AudioSpeechToText converts at once (Roblox's docs)
-pub const TRANSCRIBE_MIN_CLIP_S: f32 = 0.5; // a recording shorter than this is dropped (estimated)
-pub const TRANSCRIBE_HOLD_S: f32 = 1.25; // silence that ends a recording; VoiceDetected stays true until then (estimated)
-pub const TRANSCRIBE_LEAD_S: f32 = 0.1; // sound kept before and after the speech (estimated)
-pub const TRANSCRIBE_LEVEL_DB: f32 = -48.0; // quietest level taken for speech (estimated)
+pub const TRANSCRIBE_MIN_CLIP_S: f32 = 0.5; // a recording shorter than this is dropped (not documented by Roblox, not measured)
+pub const TRANSCRIBE_HOLD_S: f32 = 1.25; // silence that ends a recording; VoiceDetected stays true until then (not documented by Roblox, not measured)
+pub const TRANSCRIBE_LEAD_S: f32 = 0.1; // sound kept before and after the speech (not documented by Roblox, not measured)
+pub const TRANSCRIBE_LEVEL_DB: f32 = -48.0; // quietest level taken for speech (not documented by Roblox, not measured)
 pub const TRANSCRIBE_OVER_NOISE_DB: f32 = 8.0; // speech is this much louder than the background (estimated)
 pub const TRANSCRIBE_NOISE_RISE_DB_S: f32 = 2.0; // how fast the background estimate follows a level that stays up (estimated)
 pub const TRANSCRIBE_MAX_CROSSINGS: f32 = 0.3; // sign changes a sample above which sound is hiss, not speech (estimated)
 pub const TRANSCRIBE_QUEUE: usize = 4; // recordings waiting to be sent; older ones are dropped (estimated)
-pub const TRANSCRIBE_TEXT_MAX_CHARS: usize = 280; // AudioSpeechToText.Text keeps its last characters (estimated)
+pub const TRANSCRIBE_TEXT_MAX_CHARS: usize = 280; // AudioSpeechToText.Text keeps its last characters (not documented by Roblox, not measured)
 pub const AUDIO_WEB_DECODE_SLICE_MS: u64 = 4; // browser: time a slice of audio decoding takes from the page's only thread (estimated: a quarter of a 60 Hz frame)
 pub const AUDIO_WEB_DECODE_REST_MS: u64 = 8; // browser: least time between two such slices, so the server's and the client's step of one frame don't both take one (estimated)
 pub const AUDIO_WEB_LEAD_S: f64 = 0.02; // browser: how far ahead of the audio clock an empty queue starts again, for the block to reach the audio thread (estimated: a message takes a few ms, and Chrome renders up to ~10 ms at a time)

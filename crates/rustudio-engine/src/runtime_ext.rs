@@ -3737,30 +3737,33 @@ thread_local! {
     pub(crate) static SOUND_RAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What sound meets first from `origin` along `dir`: (part or Terrain, the
-/// point, how far). BasePart.AudioCanCollide decides, not CanCollide or
-/// CanQuery; water and what is under `skip` let it pass.
-pub(crate) fn sound_ray(lua: &Lua, origin: Vec3, dir: Vec3, skip: &[Ref]) -> mlua::Result<Option<(Ref, Vec3, f32)>> {
-    sound_ray_in(lua, origin, dir, skip, false)
+/// What sound meets first: (part or Terrain, the point, its normal, how far).
+pub(crate) type SoundHit = (Ref, Vec3, Vec3, f32);
+
+/// What sound meets first from `origin` along `dir`. BasePart.AudioCanCollide
+/// decides, not CanCollide or CanQuery; water and what is under `skip` let it
+/// pass.
+pub(crate) fn sound_ray(lua: &Lua, origin: Vec3, dir: Vec3, skip: &[Ref]) -> mlua::Result<Option<SoundHit>> {
+    let list = FilterRefs::from_iter_refs(skip.iter().copied());
+    sound_ray_in(lua, origin, dir, Filter { list, brute_force: true, ..Filter::none() })
 }
 
 /// The same against `wall` alone.
-pub(crate) fn sound_ray_at(lua: &Lua, origin: Vec3, dir: Vec3, wall: Ref) -> mlua::Result<Option<(Ref, Vec3, f32)>> {
-    sound_ray_in(lua, origin, dir, &[wall], true)
+pub(crate) fn sound_ray_at(lua: &Lua, origin: Vec3, dir: Vec3, wall: Ref) -> mlua::Result<Option<SoundHit>> {
+    let list = FilterRefs::from_iter_refs([wall]);
+    sound_ray_in(lua, origin, dir, Filter { list, include: true, brute_force: true, ..Filter::none() })
 }
 
-fn sound_ray_in(lua: &Lua, origin: Vec3, dir: Vec3, list: &[Ref], include: bool) -> mlua::Result<Option<(Ref, Vec3, f32)>> {
+/// The same for the walls of a room, which CanCollide decides too.
+pub(crate) fn room_ray(lua: &Lua, origin: Vec3, dir: Vec3, own: Ref) -> mlua::Result<Option<SoundHit>> {
+    let list = FilterRefs::from_iter_refs([own]);
+    sound_ray_in(lua, origin, dir, Filter { list, respect_collide: true, ..Filter::none() })
+}
+
+fn sound_ray_in(lua: &Lua, origin: Vec3, dir: Vec3, filter: Filter) -> mlua::Result<Option<SoundHit>> {
     #[cfg(test)]
     SOUND_RAYS.set(SOUND_RAYS.get() + 1);
-    let filter = Filter {
-        list: FilterRefs::from_iter_refs(list.iter().copied()),
-        include,
-        brute_force: true,
-        ignore_water: true,
-        audible_only: true,
-        ..Filter::none()
-    };
-    Ok(cast(lua, origin, dir, &filter)?.map(|(r, at, _, t)| (r, at, t)))
+    cast(lua, origin, dir, &Filter { ignore_water: true, audible_only: true, ..filter })
 }
 
 /// Closest hit along origin + dir (dir's length is the range) within `root`
