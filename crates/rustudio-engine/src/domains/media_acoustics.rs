@@ -16,8 +16,10 @@
 //! smoothly while rendering. With the simulation off nothing is cast and
 //! `render_listener` renders exactly as without it.
 //!
-//! Roblox documents the switches, not the model. The model and its numbers
-//! (mech.rs) are estimates.
+//! Roblox documents the switches, not the model. Walls muffle by their mass
+//! and the way around one costs little and no treble, as measured in Studio
+//! 0.751; mech.rs has the numbers and what wasn't measured. The reverb is an
+//! estimate.
 use glam::Vec3;
 
 use rustudio_core::mech;
@@ -50,10 +52,10 @@ struct Pair {
     parts: Parts,
     ends: [Vec3; 2],
     traced_at: f64,
-    /// Which circle around an obstacle is searched next.
-    circle: usize,
-    /// The best way around found so far.
-    detour: Option<Vec3>,
+    /// Which side of an obstacle is searched next.
+    side: usize,
+    /// The side the best way around found so far is on.
+    detour: Option<usize>,
     goal: Path,
     now: Path,
     low: f32,
@@ -203,26 +205,35 @@ impl Rays<'_> {
         Ok(rustudio_physics::physics::phys_props(world(self.lua)?.d(), r).acoustic_absorption.clamp(0.0, 1.0))
     }
 
-    /// What of the sound gets straight from `from` to `to`, and the first
-    /// wall in its way.
+    /// The mass (density times studs) of the walls straight between `from` and
+    /// `to`, and where the first one starts.
     fn through(&mut self, from: Vec3, to: Vec3, skip: &[Ref]) -> mlua::Result<(f32, Option<Vec3>)> {
         let step = (to - from).normalize_or_zero() * 0.01;
-        let (mut at, mut gain, mut first) = (from, 1.0, None);
+        let (mut at, mut mass, mut first) = (from, 0.0, None);
         for _ in 0..mech::ACOUSTIC_WALLS {
-            let Some((wall, hit, _)) = self.cast(at, to, skip)? else { return Ok((gain, first)) };
+            let Some((wall, hit, _)) = self.cast(at, to, skip)? else { break };
             first = first.or(Some(hit));
-            let [hard, soft] = mech::ACOUSTIC_WALL_GAIN;
-            gain *= hard + (soft - hard) * self.absorbs(wall)?;
             // (from inside, a ray leaves a part without meeting it)
             at = hit + step;
+            // Its other face is met on the way back, from the ears or from
+            // where the same part is entered again.
+            let end = self.cast_at(at, to, wall)?.map_or(to, |again| again - step);
+            let out = self.cast_at(end, hit, wall)?.unwrap_or(end);
+            let density = rustudio_physics::physics::phys_props(world(self.lua)?.d(), wall).density;
+            mass += density * hit.distance(out);
         }
-        Ok((0.0, first))
+        Ok((mass, first))
+    }
+
+    fn cast_at(&mut self, from: Vec3, to: Vec3, wall: Ref) -> mlua::Result<Option<Vec3>> {
+        self.left = self.left.saturating_sub(1);
+        Ok(ext::sound_ray_at(self.lua, from, to - from, wall)?.map(|(_, at, _)| at))
     }
 }
 
-/// Rays one pair needs at most: five straight ones, the check of a known
-/// way around, and a circle of eight more.
-const PAIR_RAYS: usize = 5 * mech::ACOUSTIC_WALLS + 2 + 16;
+/// Rays one pair needs at most: three for each wall, and two sides of the
+/// first one searched for a way around.
+const PAIR_RAYS: usize = 3 * mech::ACOUSTIC_WALLS + 2 * 2 * (mech::ACOUSTIC_DETOUR_RADII.len() + mech::ACOUSTIC_DETOUR_HALVINGS);
 
 /// Traces what is due and moves every path a frame on. `dt`: the frame.
 pub(super) fn step(lua: &Lua, lists: &NodeLists, dt: f64) -> mlua::Result<()> {
@@ -322,7 +333,7 @@ fn trace(lua: &Lua, a: &mut Acoustics, wanted: &[Wanted]) -> mlua::Result<()> {
             parts: *parts,
             ends: [*source, *ears],
             traced_at: f64::NEG_INFINITY,
-            circle: 0,
+            side: 0,
             detour: None,
             goal: open,
             now: open,
@@ -347,67 +358,84 @@ impl Pair {
     fn look(&mut self, rays: &mut Rays, skip: &[Ref]) -> mlua::Result<()> {
         let [source, ears] = self.ends;
         let (mut gain, mut hz, mut from) = (1.0, OPEN_HZ, source);
-        let straight = ears - source;
-        let len = straight.length();
-        if (self.parts.occlusion || self.parts.diffraction) && len > 0.5 {
-            let ahead = straight / len;
-            let (u, v) = ahead.any_orthonormal_pair();
-            // The source as five points: an edge covers them one by one.
-            let mut open = 0.0;
-            let mut wall = None;
-            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                let r = mech::ACOUSTIC_SOURCE_RADIUS.min(len * 0.25);
-                let (g, first) = rays.through(source + (u * x + v * y) * r, ears, skip)?;
-                open += g / 5.0;
-                wall = wall.or(first);
+        let len = source.distance(ears);
+        let mut wall = None;
+        if self.parts.occlusion && len > 0.5 {
+            let mass;
+            (mass, wall) = rays.through(source, ears, skip)?;
+            hz = (mech::ACOUSTIC_MUFFLE_HZ * mass.powf(-mech::ACOUSTIC_MUFFLE_POWER)).clamp(mech::ACOUSTIC_MUFFLE_MIN_HZ, OPEN_HZ);
+        }
+        match wall {
+            Some(at) if self.parts.diffraction => {
+                if let Some(edge) = self.way_around(rays, at, skip)? {
+                    let longer = source.distance(edge) + edge.distance(ears) - len;
+                    let bent = dsp::db(-mech::ACOUSTIC_DETOUR_LOSS_DB * longer / (longer + 1.0));
+                    let straight = (1.0 + (mech::ACOUSTIC_JUDGE_HZ / hz).powi(2)).sqrt().recip();
+                    if bent > straight {
+                        (gain, hz, from) = (bent, OPEN_HZ, edge);
+                    }
+                }
             }
-            // How much of it is what came through a wall.
-            let muffled = ((1.0 - open) / (1.0 - mech::ACOUSTIC_WALL_GAIN[1])).clamp(0.0, 1.0);
-            let straight_hz = OPEN_HZ * (mech::ACOUSTIC_WALL_HZ / OPEN_HZ).powf(muffled);
-            if self.parts.occlusion {
-                (gain, hz) = (open, straight_hz);
-            }
-            self.detour = match wall {
-                Some(at) if self.parts.diffraction => self.way_around(rays, at, (u, v), skip)?,
-                _ => None,
-            };
-            if let (Some(edge), true) = (self.detour, self.parts.occlusion) {
-                let longer = source.distance(edge) + edge.distance(ears) - len;
-                let bent = 1.0 / (1.0 + mech::ACOUSTIC_DETOUR_LOSS * longer);
-                // Both arrive; the stronger says how it sounds and from where.
-                let share = bent * bent / (bent * bent + open * open).max(1e-9);
-                let bent_hz = mech::ACOUSTIC_DETOUR_HZ / (1.0 + longer);
-                gain = (bent * bent + open * open).sqrt().min(1.0);
-                hz = straight_hz * (bent_hz.max(200.0) / straight_hz).powf(share);
-                from = source.lerp(edge, share);
-            }
-        } else {
-            self.detour = None;
+            _ => self.detour = None,
         }
         self.goal = Path { gain, hz, from, send: if self.parts.reverb { gain.sqrt() } else { 0.0 } };
         Ok(())
     }
 
-    /// The shortest way from the source to the ears past the wall at `at`
-    /// that was found so far: the one known, if it is still clear, or a
-    /// shorter one through the next circle around `at`.
-    fn way_around(&mut self, rays: &mut Rays, at: Vec3, (u, v): (Vec3, Vec3), skip: &[Ref]) -> mlua::Result<Option<Vec3>> {
+    /// The shortest way found so far from the source to the ears past the
+    /// wall at `at`: on the side known, or on the next one if that is shorter.
+    fn way_around(&mut self, rays: &mut Rays, at: Vec3, skip: &[Ref]) -> mlua::Result<Option<Vec3>> {
         let [source, ears] = self.ends;
-        let length = |p: Vec3| source.distance(p) + p.distance(ears);
-        let mut best = match self.detour {
-            Some(p) if rays.passes_by(source, p, ears, skip)? => Some(p),
-            _ => None,
+        let known = match self.detour {
+            Some(side) => self.edge(rays, at, side, skip)?,
+            None => None,
         };
-        let r = mech::ACOUSTIC_DETOUR_RADII[self.circle % mech::ACOUSTIC_DETOUR_RADII.len()];
-        self.circle += 1;
-        for i in 0..8 {
-            let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-            let p = at + (u * c + v * s) * r;
-            if best.is_none_or(|b| length(p) < length(b) - 0.1) && rays.passes_by(source, p, ears, skip)? {
-                best = Some(p);
-            }
+        let next = self.side;
+        self.side = (next + 1) % 8;
+        if known.is_some() && self.detour == Some(next) {
+            return Ok(known);
         }
-        Ok(best)
+        let other = self.edge(rays, at, next, skip)?;
+        let length = |p: Vec3| source.distance(p) + p.distance(ears);
+        Ok(match (known, other) {
+            (Some(k), Some(o)) if length(o) > length(k) - 0.1 => Some(k),
+            (k, None) => {
+                self.detour = self.detour.filter(|_| k.is_some());
+                k
+            }
+            (_, o) => {
+                self.detour = Some(next);
+                o
+            }
+        })
+    }
+
+    /// The wall's edge from `at` towards `side`: to one side, up, to the
+    /// other, down, then the ways between them.
+    fn edge(&self, rays: &mut Rays, at: Vec3, side: usize, skip: &[Ref]) -> mlua::Result<Option<Vec3>> {
+        let [source, ears] = self.ends;
+        let ahead = (ears - source).normalize_or_zero();
+        let across = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
+        let turn = (side % 4) as f32 * std::f32::consts::FRAC_PI_2 + (side / 4) as f32 * std::f32::consts::FRAC_PI_4;
+        let way = across * turn.cos() + across.cross(ahead) * turn.sin();
+        let mut behind = at;
+        for r in mech::ACOUSTIC_DETOUR_RADII {
+            let mut past = at + way * r;
+            if !rays.passes_by(source, past, ears, skip)? {
+                behind = past;
+                continue;
+            }
+            for _ in 0..mech::ACOUSTIC_DETOUR_HALVINGS {
+                let mid = (behind + past) * 0.5;
+                if rays.passes_by(source, mid, ears, skip)? {
+                    past = mid;
+                } else {
+                    behind = mid;
+                }
+            }
+            return Ok(Some(past));
+        }
+        Ok(None)
     }
 }
 

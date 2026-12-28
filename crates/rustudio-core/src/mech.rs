@@ -1505,18 +1505,24 @@ pub const AUDIO_DEVICE_CHECK_SECS: f64 = 0.5; // how often the output device thr
 pub const AUDIO_DEVICE_RETRY_SECS: f64 = 1.0; // wait after a failed open of the output device, doubled each time (estimated)
 pub const AUDIO_DEVICE_RETRY_MAX_SECS: f64 = 8.0; // and at most this long, so headphones plugged in later are found (estimated)
 // Acoustic simulation of AudioEmitters and AudioListeners (domains/
-// media_acoustics.rs). Roblox publishes the switches, not the model: every
-// number here is an estimate.
-pub const ACOUSTIC_RAYS_PER_FRAME: usize = 64; // most rays a frame, for all emitters and listeners together
-pub const ACOUSTIC_REFRESH_SECS: f64 = 0.05; // how old a pair's path gets before it is traced again
-pub const ACOUSTIC_SETTLE_SECS: f32 = 0.08; // how fast the sound follows what was traced
-pub const ACOUSTIC_WALLS: usize = 4; // walls a straight path goes through at most; behind more it is silent
-pub const ACOUSTIC_WALL_GAIN: [f32; 2] = [0.4, 0.08]; // what passes a wall whose material absorbs nothing, and everything
-pub const ACOUSTIC_WALL_HZ: f32 = 900.0; // and up to which pitch
-pub const ACOUSTIC_SOURCE_RADIUS: f32 = 1.5; // half the size of a source, studs: an edge covers it bit by bit
-pub const ACOUSTIC_DETOUR_RADII: [f32; 4] = [3.0, 8.0, 18.0, 40.0]; // how far around an obstacle a way past it is looked for, studs
-pub const ACOUSTIC_DETOUR_LOSS: f32 = 0.12; // a way past an edge that is `d` studs longer keeps 1 / (1 + this * d) of the sound
-pub const ACOUSTIC_DETOUR_HZ: f32 = 9000.0; // and the pitches up to this / (1 + d)
+// media_acoustics.rs). Roblox publishes the switches, not the model. Walls
+// and the way around them are fitted to losses measured in Studio 0.751, 20
+// studs from the source: walls of Wood, Fabric, Glass, Concrete and Metal, 1
+// to 16 studs of Concrete, two walls, a closed box, and ways around up to 10
+// studs longer. Not measured: longer ways, more than two walls, meshes,
+// Terrain, and what turning only diffraction or occlusion off does. The rest,
+// rooms included, is an estimate.
+pub const ACOUSTIC_RAYS_PER_FRAME: usize = 64; // most rays a frame, for all emitters and listeners together (estimated)
+pub const ACOUSTIC_REFRESH_SECS: f64 = 0.05; // how old a pair's path gets before it is traced again (estimated)
+pub const ACOUSTIC_SETTLE_SECS: f32 = 0.08; // how fast the sound follows what was traced (estimated)
+pub const ACOUSTIC_WALLS: usize = 4; // walls counted on a straight path at most (estimated)
+pub const ACOUSTIC_MUFFLE_HZ: f32 = 2750.0; // walls of mass 1 (density times studs) let pitches up to this through, first order (measured)
+pub const ACOUSTIC_MUFFLE_POWER: f32 = 1.7; // and walls of mass `m` up to that / m^this (measured)
+pub const ACOUSTIC_MUFFLE_MIN_HZ: f32 = 25.0; // but never less (measured: 16 studs of Concrete)
+pub const ACOUSTIC_DETOUR_LOSS_DB: f32 = 3.0; // a way around that is `d` studs longer loses this * d / (d + 1), at every pitch (measured)
+pub const ACOUSTIC_JUDGE_HZ: f32 = 1000.0; // the way through or around that is louder at this pitch is heard (estimated)
+pub const ACOUSTIC_DETOUR_RADII: [f32; 4] = [3.0, 8.0, 18.0, 40.0]; // how far around an obstacle a way past it is looked for, studs (estimated; Studio finds none past a wall of 400 studs)
+pub const ACOUSTIC_DETOUR_HALVINGS: usize = 4; // how often the gap between such a way and the wall is then halved to find its edge (estimated)
 pub const ACOUSTIC_ROOM_RAYS: usize = 32; // directions a listener's room is measured in
 pub const ACOUSTIC_ROOM_REACH: f32 = 250.0; // a wall farther than this is open air, studs
 pub const ACOUSTIC_ROOM_WET_DB: f32 = -9.0; // reverb of a closed room of hard walls against the sound itself

@@ -3741,10 +3741,20 @@ thread_local! {
 /// point, how far). BasePart.AudioCanCollide decides, not CanCollide or
 /// CanQuery; water and what is under `skip` let it pass.
 pub(crate) fn sound_ray(lua: &Lua, origin: Vec3, dir: Vec3, skip: &[Ref]) -> mlua::Result<Option<(Ref, Vec3, f32)>> {
+    sound_ray_in(lua, origin, dir, skip, false)
+}
+
+/// The same against `wall` alone.
+pub(crate) fn sound_ray_at(lua: &Lua, origin: Vec3, dir: Vec3, wall: Ref) -> mlua::Result<Option<(Ref, Vec3, f32)>> {
+    sound_ray_in(lua, origin, dir, &[wall], true)
+}
+
+fn sound_ray_in(lua: &Lua, origin: Vec3, dir: Vec3, list: &[Ref], include: bool) -> mlua::Result<Option<(Ref, Vec3, f32)>> {
     #[cfg(test)]
     SOUND_RAYS.set(SOUND_RAYS.get() + 1);
     let filter = Filter {
-        list: FilterRefs::from_iter_refs(skip.iter().copied()),
+        list: FilterRefs::from_iter_refs(list.iter().copied()),
+        include,
         brute_force: true,
         ignore_water: true,
         audible_only: true,

@@ -352,7 +352,9 @@ fn a_clone_of_a_playing_player_is_silent() {
 
 /// A listener and an emitter 20 studs ahead of it, simulated, and `code`.
 fn simulated(code: &str) -> Runtime {
-    tests_store_tone("rbxassetid://9900014005", 5.0);
+    // (in the middle of the 2 to 6 kHz the walls were measured in)
+    let tone = |i: usize| 0.5 * (std::f32::consts::TAU * 3300.0 * i as f32 / 48000.0).sin();
+    pcm_store("rbxassetid://9900014005", Arc::new(Pcm { rate: 48000, chans: vec![(0..48000 * 5).map(tone).collect()] }));
     client(&format!(
         r#"
         local floor = workspace:FindFirstChild("Baseplate")
@@ -389,9 +391,6 @@ fn walls_muffle_a_simulated_emitter() {
     let open = settled(&simulated(""))[0];
     let level = |code: &str| settled(&simulated(code))[0] / open;
     let big = "Vector3.new(400, 400, 1)";
-    let marble = level(&format!("wall({big}, Enum.Material.Marble)"));
-    let fabric = level(&format!("wall({big}, Enum.Material.Fabric)"));
-    assert!((0.05..0.45).contains(&marble) && fabric < marble * 0.8, "marble {marble}, fabric {fabric}");
     // Every switch that turns it off, and a wall sound doesn't meet.
     for off in [
         "w.AudioCanCollide = false",
@@ -401,20 +400,47 @@ fn walls_muffle_a_simulated_emitter() {
         "ear.OcclusionEnabled = Enum.SimulationMode.Disabled",
         "ss.OcclusionEnabled = false",
     ] {
-        let heard = level(&format!("w = wall({big}) {off}"));
+        let heard = level(&format!("w = wall({big}, Enum.Material.Concrete) {off}"));
         assert!((heard - 1.0).abs() < 1e-3, "{off}: {heard}");
     }
-    let forced = level(&format!("wall({big}) ss.OcclusionEnabled = false for _, n in {{ ear, em }} do n.OcclusionEnabled = Enum.SimulationMode.Enabled end"));
+    let forced = level(&format!("wall({big}, Enum.Material.Concrete) ss.OcclusionEnabled = false for _, n in {{ ear, em }} do n.OcclusionEnabled = Enum.SimulationMode.Enabled end"));
     assert!(forced < 0.45, "on for these two: {forced}");
     // CanQuery and CanCollide are other matters.
-    let ghost = level(&format!("w = wall({big}) w.CanCollide = false w.CanQuery = false w.CanTouch = false"));
+    let ghost = level(&format!("w = wall({big}, Enum.Material.Concrete) w.CanCollide = false w.CanQuery = false w.CanTouch = false"));
     assert!(ghost < 0.45, "{ghost}");
+}
+
+/// What walls take off at 2 to 6 kHz, in dB, as measured in Studio 0.751.
+#[test]
+fn walls_take_what_studio_measured() {
+    let in_db = |x: f32| 20.0 * x.log10();
+    let level = |code: &str| {
+        let [l, r] = settled(&simulated(code));
+        ((l * l + r * r).sqrt(), in_db(r / l))
+    };
+    let open = level("").0;
+    let concrete = |size: &str, x: f32, z: f32| format!("wall(Vector3.new({size}), Enum.Material.Concrete).Position = Vector3.new({x}, 50, {z}) ");
+    let cases = [
+        ("a wall", concrete("400, 400, 1", 0.0, -10.0), 14.2),
+        ("a thick wall", concrete("400, 400, 4", 0.0, -10.0), 34.2),
+        ("two walls", concrete("400, 400, 1", 0.0, -13.0) + &concrete("400, 400, 1", 0.0, -7.0), 24.4),
+        ("around a small wall", concrete("30, 16, 2", 0.0, -10.0), 2.8),
+    ];
+    for (name, code, want) in cases {
+        let loss = -in_db(level(&code).0 / open);
+        assert!((loss - want).abs() < 1.5, "{name}: {loss} dB, Studio {want}");
+    }
+    // Its right edge a stud from the straight line: heard from there, 2.8 dB
+    // louder on the right.
+    let (near, right) = level(&concrete("30, 16, 2", -14.0, -10.0));
+    let loss = -in_db(near / open);
+    assert!((loss - 0.5).abs() < 1.0 && (right - 2.8).abs() < 1.6, "{loss} dB, right {right} dB louder");
 }
 
 #[test]
 fn sound_comes_around_an_edge() {
     // A wall from far left to 2 studs right of the straight line.
-    let half = "local w = wall(Vector3.new(400, 400, 1)) w.Position = Vector3.new(-198, 50, -10)";
+    let half = "local w = wall(Vector3.new(400, 400, 1), Enum.Material.Concrete) w.Position = Vector3.new(-198, 50, -10)";
     let bent = settled(&simulated(half));
     let blocked = settled(&simulated(&format!("{half} ss.DiffractionEnabled = false")));
     assert!(bent[0] + bent[1] > 1.3 * (blocked[0] + blocked[1]), "{bent:?} {blocked:?}");
