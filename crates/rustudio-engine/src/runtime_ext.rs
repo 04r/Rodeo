@@ -13495,12 +13495,21 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let compute_cfg = true;
                 compute_cfg
                     .then(|| {
+                        let precise_tris = coll_fid == rustudio_physics::physics_mesh::FIDELITY_PRECISE
+                            && parsed_mesh.as_ref().is_some_and(|m| {
+                                rustudio_physics::physics_mesh::uses_precise_triangles(&m.positions)
+                            });
                         // Reuse collision.rs's background-decomposed & disk-cached unit
                         // hulls when ready so CreateMeshPartAsync never re-runs V-HACD
-                        // synchronously on the Lua thread.
-                        let cached_hulls = match rustudio_physics::collision::hulls(&content, coll_fid) {
-                            rustudio_physics::collision::Lookup::Ready(h) => Some(h),
-                            _ => None,
+                        // synchronously on the Lua thread. Open/thin terrain sheets at
+                        // Precise fidelity encode exact 3-vertex triangle hulls instead.
+                        let cached_hulls = if precise_tris {
+                            None
+                        } else {
+                            match rustudio_physics::collision::hulls(&content, coll_fid) {
+                                rustudio_physics::collision::Lookup::Ready(h) => Some(h),
+                                _ => None,
+                            }
                         };
                         if let Some(h) = cached_hulls {
                             Some(rustudio_physics::physics_mesh::build_physical_config_from_hulls(
