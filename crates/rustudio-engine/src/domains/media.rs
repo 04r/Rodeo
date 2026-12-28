@@ -61,6 +61,9 @@ pub mod playback;
 pub mod video;
 #[path = "media_voice.rs"]
 pub mod voice;
+#[cfg(target_arch = "wasm32")]
+#[path = "media_web.rs"]
+mod web;
 
 use dsp::Buf;
 pub use misc::speech::request_of as speech_request;
@@ -687,7 +690,12 @@ fn pcm_store(id: &str, p: Arc<Pcm>) {
             const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
             cache.insert_bounded(id, p, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES);
         }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        #[cfg(target_arch = "wasm32")]
+        {
+            let max = web::pcm_cache_bytes();
+            cache.insert_bounded(id, p, max, max);
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             cache.insert_unbounded(id, p);
         }
@@ -715,6 +723,7 @@ enum GotLen {
 
 enum DecodeInput {
     Bytes(Arc<Vec<u8>>),
+    #[cfg(not(target_arch = "wasm32"))]
     Path(std::path::PathBuf),
 }
 
@@ -730,6 +739,44 @@ struct ProbeJob {
     result: std::sync::mpsc::Sender<Result<f64, String>>,
 }
 
+impl DecodeJob {
+    /// Keeps what the asset decoded to, or the silence that stands in for a
+    /// built-in sound that didn't, and hands it over.
+    fn done(self, decoded: Result<Pcm, String>) {
+        let decoded = match decoded {
+            Ok(p) => Ok(Arc::new(p)),
+            Err(e) => builtin_sound_pcm(&self.id).ok_or(e),
+        };
+        if let Ok(p) = &decoded {
+            pcm_store(&self.id, p.clone());
+        }
+        let _ = self.result.send(decoded);
+    }
+}
+
+impl ProbeJob {
+    fn run(self) {
+        let probed = match sound_len_cached(&self.id) {
+            Some(secs) => Ok(secs),
+            None => crate::audio::probe_duration_secs(&self.bytes).inspect(|secs| sound_len_store(&self.id, *secs)),
+        };
+        let _ = self.result.send(probed);
+    }
+}
+
+/// Queues a decode or a probe for the workers; false when they are gone.
+#[cfg(not(target_arch = "wasm32"))]
+fn queue_decode(job: DecodeJob) -> bool {
+    decode_jobs().send(job).is_ok()
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn queue_probe(job: ProbeJob) -> bool {
+    probe_jobs().send(job).is_ok()
+}
+#[cfg(target_arch = "wasm32")]
+use web::{queue_decode, queue_probe};
+
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
     static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<DecodeJob>> = std::sync::OnceLock::new();
     JOBS.get_or_init(|| {
@@ -743,33 +790,15 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
             std::thread::spawn(move || loop {
                 let job = { rx.lock().unwrap().recv() };
                 let Ok(job) = job else { break };
-                let decoded = match pcm_cached(&job.id) {
-                    Some(p) => Ok(p),
-                    None => {
-                        let bytes = match job.input {
-                            DecodeInput::Bytes(b) => Ok(b),
-                            DecodeInput::Path(path) => {
-                                std::fs::read(&path).map(Arc::new).map_err(|e| e.to_string())
-                            }
-                        };
-                        bytes
-                            .and_then(|b| crate::audio::decode_pcm(&b))
-                            .map(|p| {
-                                let p = Arc::new(p);
-                                pcm_store(&job.id, p.clone());
-                                p
-                            })
-                            .or_else(|e| {
-                                if let Some(pcm) = builtin_sound_pcm(&job.id) {
-                                    pcm_store(&job.id, pcm.clone());
-                                    Ok(pcm)
-                                } else {
-                                    Err(e)
-                                }
-                            })
-                    }
+                if let Some(p) = pcm_cached(&job.id) {
+                    let _ = job.result.send(Ok(p));
+                    continue;
+                }
+                let bytes = match &job.input {
+                    DecodeInput::Bytes(b) => Ok(b.clone()),
+                    DecodeInput::Path(path) => std::fs::read(path).map(Arc::new).map_err(|e| e.to_string()),
                 };
-                let _ = job.result.send(decoded);
+                job.done(bytes.and_then(|b| crate::audio::decode_pcm(&b)));
             });
         }
         tx
@@ -783,14 +812,15 @@ thread_local! {
 }
 
 /// A new frame's game-thread decoding (`take_sync_decode`), at the start of
-/// the media step.
+/// the media step. In the browser all of it is on that thread: a slice of it.
 fn begin_frame_decodes() {
     SYNC_DECODED.with(|c| c.set(0));
+    #[cfg(target_arch = "wasm32")]
+    web::run_jobs();
 }
 
 /// Whether `len` more compressed bytes fit in this frame's game-thread
 /// decoding (`mech::AUDIO_SYNC_DECODE_BYTES`); counts them when they do.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn take_sync_decode(len: usize) -> bool {
     SYNC_DECODED.with(|c| {
         let used = c.get() + len;
@@ -802,6 +832,7 @@ fn take_sync_decode(len: usize) -> bool {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn probe_jobs() -> &'static std::sync::mpsc::Sender<ProbeJob> {
     static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<ProbeJob>> = std::sync::OnceLock::new();
     JOBS.get_or_init(|| {
@@ -813,14 +844,7 @@ fn probe_jobs() -> &'static std::sync::mpsc::Sender<ProbeJob> {
             std::thread::spawn(move || loop {
                 let job = { rx.lock().unwrap().recv() };
                 let Ok(job) = job else { break };
-                let probed = match sound_len_cached(&job.id) {
-                    Some(secs) => Ok(secs),
-                    None => crate::audio::probe_duration_secs(&job.bytes).map(|secs| {
-                        sound_len_store(&job.id, secs);
-                        secs
-                    }),
-                };
-                let _ = job.result.send(probed);
+                job.run();
             });
         }
         tx
@@ -828,13 +852,6 @@ fn probe_jobs() -> &'static std::sync::mpsc::Sender<ProbeJob> {
 }
 
 fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (id, bytes, eager);
-        return Got::Failed("audio decoding not yet enabled on wasm32".into());
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     // An AudioPlayer's cached asset is ready in the frame it is parented
     // while this frame's decoding on the game thread stays within
     // AUDIO_SYNC_DECODE_BYTES; the rest decode on the workers and arrive a
@@ -843,7 +860,8 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     // there either: an AudioPlayer's load is handed off and the call
     // returns [verified: matches Roblox]. Legacy Sound readiness is polled
     // by the frame loop.
-    // --fixed-dt decodes here so a run repeats frame for frame.
+    // --fixed-dt decodes here so a run repeats frame for frame. The browser's
+    // game thread is also the page's, so nothing decodes whole on it.
     let sim = rustudio_core::sim_clock::on();
     if sim && !eager && bytes.len() < 1 << 21 {
         return match crate::audio::decode_pcm(&bytes) {
@@ -855,7 +873,11 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
             Err(e) => Got::Failed(e),
         };
     }
-    let sync = if sim { bytes.len() < 1 << 21 } else { eager && take_sync_decode(bytes.len()) };
+    let sync = if sim {
+        bytes.len() < 1 << 21
+    } else {
+        eager && !cfg!(target_arch = "wasm32") && take_sync_decode(bytes.len())
+    };
     if sync {
         return match crate::audio::decode_pcm(&bytes) {
             Ok(p) => {
@@ -868,10 +890,10 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let job = DecodeJob { id: id.to_owned(), input: DecodeInput::Bytes(bytes), result: tx };
-    match decode_jobs().send(job) {
-        Ok(()) => Got::Pending(Load::Decode(rx)),
-        Err(_) => Got::Failed("decoder stopped".into()),
-    }
+    if queue_decode(job) {
+        Got::Pending(Load::Decode(rx))
+    } else {
+        Got::Failed("decoder stopped".into())
     }
 }
 
@@ -879,9 +901,10 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
 fn decode_path(id: &str, path: std::path::PathBuf) -> Got {
     let (tx, rx) = std::sync::mpsc::channel();
     let job = DecodeJob { id: id.to_owned(), input: DecodeInput::Path(path), result: tx };
-    match decode_jobs().send(job) {
-        Ok(()) => Got::Pending(Load::Decode(rx)),
-        Err(_) => Got::Failed("decoder stopped".into()),
+    if queue_decode(job) {
+        Got::Pending(Load::Decode(rx))
+    } else {
+        Got::Failed("decoder stopped".into())
     }
 }
 
@@ -999,9 +1022,8 @@ fn poll_load(id: &str, l: Load) -> Got {
 }
 
 fn probe_len(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> GotLen {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = eager;
+    let sim = rustudio_core::sim_clock::on();
+    if (sim || eager && !cfg!(target_arch = "wasm32")) && bytes.len() < 1 << 21 {
         return match crate::audio::probe_duration_secs(&bytes) {
             Ok(secs) => {
                 sound_len_store(id, secs);
@@ -1010,23 +1032,11 @@ fn probe_len(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> GotLen {
             Err(_) => GotLen::Failed,
         };
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if (eager || rustudio_core::sim_clock::on()) && bytes.len() < 1 << 21 {
-            return match crate::audio::probe_duration_secs(&bytes) {
-                Ok(secs) => {
-                    sound_len_store(id, secs);
-                    GotLen::Ready(secs)
-                }
-                Err(_) => GotLen::Failed,
-            };
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let job = ProbeJob { id: id.to_owned(), bytes, result: tx };
-        match probe_jobs().send(job) {
-            Ok(()) => GotLen::Pending(SoundLoad::Probe(rx)),
-            Err(_) => GotLen::Failed,
-        }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if queue_probe(ProbeJob { id: id.to_owned(), bytes, result: tx }) {
+        GotLen::Pending(SoundLoad::Probe(rx))
+    } else {
+        GotLen::Failed
     }
 }
 

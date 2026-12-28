@@ -97,7 +97,7 @@ impl Bundle {
 /// Xbox Edge SRA sandbox, or mobile-SoC tablets) where eager multi-thousand
 /// file packs and unbounded dynamic asset caches risk OOM tab kills.
 #[cfg(target_arch = "wasm32")]
-fn constrained_memory_browser() -> bool {
+pub fn constrained_memory_browser() -> bool {
     if crate::rustudio_settings::mobile_ui() {
         return true;
     }

@@ -683,16 +683,8 @@ impl<S: Source> Source for Process<S> {
 /// applies live master volume + mute smoothly on the audio thread and runs the peak limiter.
 pub struct MasterOut<S> {
     inner: S,
-    local_muted: Arc<AtomicBool>,
-    gain_fn: fn() -> f32,
-    limit: bool,
-    limiter: LimiterState,
+    stage: MasterStage,
     right: Option<f32>,
-    frames: u32,
-    cur_gain: f32,
-    step_gain: f32,
-    ramp_left: u32,
-    initialized: bool,
 }
 
 impl<S> MasterOut<S> {
@@ -702,13 +694,30 @@ impl<S> MasterOut<S> {
         gain_fn: fn() -> f32,
         limit: bool,
     ) -> Self {
+        Self { inner, stage: MasterStage::new(local_muted, gain_fn, limit), right: None }
+    }
+}
+
+/// [`MasterOut`]'s gain and limiter, a stereo frame at a time.
+pub struct MasterStage {
+    local_muted: Arc<AtomicBool>,
+    gain_fn: fn() -> f32,
+    limit: bool,
+    limiter: LimiterState,
+    frames: u32,
+    cur_gain: f32,
+    step_gain: f32,
+    ramp_left: u32,
+    initialized: bool,
+}
+
+impl MasterStage {
+    pub fn new(local_muted: Arc<AtomicBool>, gain_fn: fn() -> f32, limit: bool) -> Self {
         Self {
-            inner,
             local_muted,
             gain_fn,
             limit,
             limiter: LimiterState::new(),
-            right: None,
             frames: 0,
             cur_gain: 1.0,
             step_gain: 0.0,
@@ -716,15 +725,9 @@ impl<S> MasterOut<S> {
             initialized: false,
         }
     }
-}
 
-impl<S: Source> Iterator for MasterOut<S> {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        if let Some(r) = self.right.take() {
-            return Some(r);
-        }
+    #[inline]
+    pub fn process(&mut self, x: [f32; 2]) -> [f32; 2] {
         const BLOCK: u32 = 128;
         if self.frames % BLOCK == 0 {
             let target = if self.local_muted.load(Ordering::Relaxed) {
@@ -743,17 +746,30 @@ impl<S: Source> Iterator for MasterOut<S> {
                 self.ramp_left = BLOCK;
             }
         }
-        let left = self.inner.next().unwrap_or(0.0);
-        let right = self.inner.next().unwrap_or(0.0);
         if self.ramp_left > 0 {
             self.cur_gain += self.step_gain;
             self.ramp_left -= 1;
         }
-        let mut x = [left * self.cur_gain, right * self.cur_gain];
-        if self.limit {
-            x = self.limiter.process_frame(x);
-        }
         self.frames = self.frames.wrapping_add(1);
+        let x = [x[0] * self.cur_gain, x[1] * self.cur_gain];
+        if self.limit {
+            self.limiter.process_frame(x)
+        } else {
+            x
+        }
+    }
+}
+
+impl<S: Source> Iterator for MasterOut<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.right.take() {
+            return Some(r);
+        }
+        let left = self.inner.next().unwrap_or(0.0);
+        let right = self.inner.next().unwrap_or(0.0);
+        let x = self.stage.process([left, right]);
         self.right = Some(x[1]);
         Some(x[0])
     }

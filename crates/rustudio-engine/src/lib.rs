@@ -23,9 +23,17 @@ pub mod cmeta;
 pub mod dtmeta;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio;
-#[cfg(not(target_arch = "wasm32"))]
+// In the browser `audio` is audio_web.rs, which has the mixer of audio.rs
+// behind it and re-exports what the engine uses of it.
+#[cfg(target_arch = "wasm32")]
+#[path = "audio_web.rs"]
+pub mod audio;
+#[cfg(target_arch = "wasm32")]
+#[path = "audio.rs"]
+mod audio_mixer;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod audio_stream;
 pub mod audio_dsp;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod audio_scene;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_capture;
@@ -69,7 +77,7 @@ mod gui_perf_bench;
 #[cfg(target_arch = "wasm32")]
 mod wasm_stubs;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_stubs::{audio, audio_dsp, audio_scene, luau_smoke_test};
+pub use wasm_stubs::{luau_smoke_test, wasm_gamepad};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "selftest/attachment_runtime.rs"]

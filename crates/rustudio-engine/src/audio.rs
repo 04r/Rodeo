@@ -1,5 +1,7 @@
 //! Audio engine for Roblox `Sound` instances, built on rodio (symphonia decoders: Ogg Vorbis,
-//! MP3, WAV, FLAC; output through cpal/ALSA, which PipeWire serves).
+//! MP3, WAV, FLAC; output through cpal/ALSA, which PipeWire serves). In the browser this is
+//! the mixer and the decoders only: `audio_web.rs` gives it an output and is what the rest
+//! of the program sees as `audio`.
 //!
 //! Every sound is keyed by a caller-chosen `u64` (normally the Sound instance's id). Each key
 //! owns one rodio `Player` connected to a shared mixer. The output device is opened lazily on
@@ -25,7 +27,9 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use rustudio_core::time::{Duration, Instant};
 
@@ -43,7 +47,8 @@ const MAX_SPEED: f32 = 100.0;
 
 /// Maximum source duration (seconds) eligible for the decoded-PCM short-sound cache.
 /// Long BGM tracks stay on the streaming decoder path.
-const PCM_CACHE_MAX_SECS: f64 = 10.0;
+const PCM_CACHE_MAX_SECS: f64 =
+    if cfg!(target_arch = "wasm32") { rustudio_core::mech::AUDIO_WEB_SHORT_SOUND_S } else { 10.0 };
 /// Maximum decoded stereo f32 PCM size per cached sound (~4 MiB ≈ 10.9 s at 48 kHz stereo).
 const PCM_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 /// Total decoded-PCM cache memory budget across all cached short sounds (48 MiB).
@@ -981,6 +986,7 @@ impl Drop for Audio {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Audio {
     fn default() -> Self {
         Self::new()
@@ -989,6 +995,7 @@ impl Default for Audio {
 
 impl Audio {
     /// Never blocks or panics: the device is opened on the first `play()`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Audio {
         let off = std::env::var_os("RUSTUDIO_NO_AUDIO").is_some_and(|v| !v.is_empty() && v != "0");
         let mut a = Audio::silent();
@@ -1048,6 +1055,22 @@ impl Audio {
         a
     }
 
+    /// Plays into `mixer` from now on; whoever holds its source pulls it.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_output(&mut self, mixer: Mixer) {
+        self.out = Output::Ready { mixer, rx: None };
+    }
+
+    /// `secs` went by that nobody pulled samples for (the browser stopped the
+    /// page): the sounds' clocks leave it out, as their audio did.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn hold(&mut self, secs: f64) {
+        let gap = Duration::from_secs_f64(secs);
+        for s in self.sounds.values_mut() {
+            s.anchor += gap;
+        }
+    }
+
     /// The post-bus master mixer feeding the output sink through `MasterOut`.
     fn master_mixer(&mut self) -> Option<Mixer> {
         if let Some(m) = &self.master {
@@ -1082,6 +1105,12 @@ impl Audio {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_open(&mut self) -> Output {
+        Output::Disabled
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_open(&mut self) -> Output {
         let (tx, rx) = mpsc::channel();
         let (hold, held) = mpsc::channel::<()>();
@@ -2619,21 +2648,54 @@ pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
 
 /// Decodes a whole asset (Ogg / MP3 / WAV / FLAC) to planar f32.
 pub fn decode_pcm(bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
-    let dec = decoder(bytes)?;
-    let ch = dec.channels().get() as usize;
-    let rate = dec.sample_rate().get();
-    let mut chans = vec![Vec::new(); ch.max(1)];
-    for (i, s) in dec.enumerate() {
-        chans[i % ch.max(1)].push(s);
+    let mut d = PcmDecode::new(bytes)?;
+    while !d.advance(usize::MAX) {}
+    Ok(d.finish())
+}
+
+/// `decode_pcm` a slice at a time: the browser has no thread to do it on.
+pub struct PcmDecode {
+    dec: Dec,
+    rate: u32,
+    chans: Vec<Vec<f32>>,
+    /// Where an Ogg Vorbis stream ends, in frames.
+    end: Option<usize>,
+}
+
+impl PcmDecode {
+    pub fn new(bytes: &Arc<Vec<u8>>) -> Result<PcmDecode, String> {
+        let dec = decoder(bytes)?;
+        let rate = dec.sample_rate().get();
+        let end = ogg_vorbis_frames(bytes);
+        // What the headers say, but no more than an 8 kbit/s file of this
+        // size holds: they can claim anything.
+        let frames = end
+            .or_else(|| dec.total_duration().map(|d| (d.as_secs_f64() * rate as f64).ceil() as usize))
+            .unwrap_or(0)
+            .min(bytes.len().saturating_mul(64));
+        let chans = (0..dec.channels().get()).map(|_| Vec::with_capacity(frames)).collect();
+        Ok(PcmDecode { dec, rate, chans, end })
     }
-    let mut n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
-    if let Some(end) = ogg_vorbis_frames(bytes) {
-        n = n.min(end);
+
+    /// Decodes up to `frames` more frames; true once there are no more.
+    pub fn advance(&mut self, frames: usize) -> bool {
+        for _ in 0..frames {
+            for c in &mut self.chans {
+                let Some(s) = self.dec.next() else { return true };
+                c.push(s);
+            }
+        }
+        false
     }
-    for c in chans.iter_mut() {
-        c.truncate(n);
+
+    pub fn finish(mut self) -> Pcm {
+        let n = self.chans.iter().map(|c| c.len()).min().unwrap_or(0);
+        let n = self.end.map_or(n, |end| n.min(end));
+        for c in &mut self.chans {
+            c.truncate(n);
+        }
+        Pcm { rate: self.rate, chans: self.chans }
     }
-    Ok(Pcm { rate, chans })
 }
 
 /// Ogg Vorbis: the last page's granule position is the stream's length in
