@@ -152,6 +152,7 @@ mod compact_layout;
 pub mod studio_ribbon;
 pub mod service_visibility;
 pub mod studio_panels;
+mod speech_prompt;
 pub mod start_page;
 pub mod group_icons;
 pub mod touch_scroll;
@@ -550,6 +551,12 @@ fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
     ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
         || ((has("--no-ui") || has("--play-only") || has("--playtest-only")) && has("--seconds"))
+}
+
+/// A run without a window, or inside the test runs' headless compositor.
+#[cfg(not(target_arch = "wasm32"))]
+fn offscreen_run(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--headless" || a == "--no-render") || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1502,6 +1509,10 @@ pub fn run() -> eframe::Result<()> {
     // (harness runs that keep a layout are not a person's)
     if !headless && (harness.plain() || harness.person_playtest()) {
         rustudio_engine::microphone::shared().arm();
+    }
+    // Roblox's speech services hear from runs a person drives only.
+    if user_settings && !offscreen_run(&argv) && !is_test_run(&argv) && (harness.plain() || harness.person_playtest()) {
+        rustudio_core::speech::allow_run();
     }
     if layout_store::enabled(&harness) {
         android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());

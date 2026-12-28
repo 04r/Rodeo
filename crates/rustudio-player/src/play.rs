@@ -2088,6 +2088,18 @@ pub(crate) fn reset_gui_share() {
     sh.saved_quality = None;
 }
 
+/// Whom the person's answer about speech-to-text is for: the place on
+/// Roblox, else the file.
+fn speech_place(doc: &Document, title: String, live_ids: Option<(u64, u64)>) -> rustudio_core::speech::Place {
+    let id = live_ids.map(|(_, place)| place).or_else(|| doc.cloud.as_ref().map(|o| o.place_id));
+    let key = match (id, &doc.path) {
+        (Some(id), _) if id != 0 => Some(format!("place:{id}")),
+        (_, Some(path)) => Some(format!("file:{}", std::path::absolute(path).unwrap_or_else(|_| path.clone()).display())),
+        _ => None,
+    };
+    rustudio_core::speech::Place { key, name: title }
+}
+
 /// The ids a session's DataModel has. A place opened from Roblox plays with
 /// its real ones, as in Studio (an unpublished one keeps 0: runtime_ext's
 /// DataModel defaults).
@@ -3063,6 +3075,7 @@ impl Game {
             }
         }
         set_place_ids(&mut server_doc, live_ids);
+        rustudio_core::speech::set_place(speech_place(&server_doc, base_title.clone(), live_ids));
         rustudio_core::load_trace::mark("play: server DataModel copied");
         let mut defaults = if two && self.default_player_scripts {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {

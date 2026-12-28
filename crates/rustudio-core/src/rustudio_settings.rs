@@ -755,6 +755,22 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::KeymapPreset,
     },
     Opt {
+        key: "text_to_speech",
+        cat: "Roblox speech services",
+        label: "Text-to-speech",
+        desc: "AudioTextToSpeech objects send their text to Roblox, under your account, and play the speech it returns. Off: they stay silent.",
+        env: "RUSTUDIO_TEXT_TO_SPEECH",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "speech_to_text",
+        cat: "Roblox speech services",
+        label: "Speech-to-text",
+        desc: "AudioSpeechToText objects send sound from the place, which can include your voice, to Roblox under your account. Each place has to ask you first; your answers are listed below.",
+        env: "RUSTUDIO_SPEECH_TO_TEXT",
+        kind: OptKind::Choice(&[("ask", "Ask for each place"), ("off", "Off")]),
+    },
+    Opt {
         key: "project_any_path",
         cat: "Projects",
         label: "Let project files reach outside their repository",
@@ -1835,6 +1851,8 @@ pub fn shown(o: &Opt) -> Shown {
         "addon_icon_pack" => Shown::Text(addon_icon_pack()),
         "addon_font_pack" => Shown::Text(addon_font_pack()),
         "addon_keymap" => Shown::Text(addon_keymap()),
+        "text_to_speech" => Shown::Bool(text_to_speech()),
+        "speech_to_text" => Shown::Choice(usize::from(!speech_to_text())),
         "project_any_path" => Shown::Bool(project_any_path()),
         "classic_death_sound" => Shown::Bool(classic_death_sound_fetch()),
         "debug_logging" => Shown::Bool(debug_logging()),
@@ -1900,6 +1918,18 @@ pub fn bool_default(key: &str) -> bool {
             | "virtual_mouse_natural_scroll"
             | "team_create_read_only"
     )
+}
+
+/// Text-to-speech may use Roblox's service (`off` / `0` in the variable: not).
+pub fn text_to_speech() -> bool {
+    resolve_bool_on_default(env("RUSTUDIO_TEXT_TO_SPEECH").as_deref(), saved("text_to_speech").as_ref())
+}
+
+/// Places may ask for speech-to-text. The variable can only turn it off: a
+/// yes comes from the person alone (speech.rs).
+pub fn speech_to_text() -> bool {
+    let off = |v: &str| matches!(v.trim(), "off" | "0" | "false");
+    !env("RUSTUDIO_SPEECH_TO_TEXT").is_some_and(|v| off(&v)) && !saved("speech_to_text").is_some_and(|v| v.as_str().is_some_and(off))
 }
 
 /// The dialog writes a value: defaults are removed from the file.

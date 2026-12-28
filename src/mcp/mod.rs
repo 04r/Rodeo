@@ -421,6 +421,11 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    /// No call is still at work.
+    pub(crate) fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// Reads the settings kept in `file`.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_settings(&mut self, file: Option<PathBuf>) {
@@ -895,6 +900,11 @@ impl crate::app::Editor {
 
     /// Runs a call (allowed, confirmed).
     pub(crate) fn mcp_run(&mut self, ctx: &egui::Context, job: Job, act: u64) {
+        // From here on the client's code, not the person, may be behind what
+        // the place does.
+        if matches!(job.tool.as_str(), "run_luau" | "load_plugin" | "reload_plugin" | "ui_action" | "play" | "send_input") {
+            rustudio_core::speech::agent_ran();
+        }
         let step = self.mcp_call(ctx, &job.tool, &job.args);
         match step {
             Step::Done(r) => self.mcp_finish(job.reply, act, r),

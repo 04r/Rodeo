@@ -7025,6 +7025,7 @@ impl RustudioApp {
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID) {
             ed.toolbox_harness_tick();
         }
+        crate::speech_prompt::show(&ctx);
         if self.ed.harness.run.no_ui {
             self.no_ui_frame(ui, &ctx, frame_start, dt);
             return;
