@@ -12,6 +12,7 @@ use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
 
 use rustudio_core::apply_budget::ApplyBudget;
 use rustudio_core::doc::Document;
+use crate::runtime::domains::media::playback;
 use crate::runtime::{RemoteMsg, RepOp, Runtime};
 use crate::replicate_streaming::{self, Streaming};
 
@@ -2225,6 +2226,7 @@ fn drain(
     }
     seat_occupants(client, &created);
     note_server_humanoids(client, &created);
+    playback::copies_arrived(&client.lua, &created);
     // (a `CharacterWrite` belongs to this batch's Character change. Left
     // behind, it would fire CharacterAdded again for the next loaded character.
     // An immediate batch keeps those whose change is still in the queue.)
@@ -3290,6 +3292,14 @@ fn apply_op(
             }
             if let Some(c) = map.s2c.get(&r).copied() {
                 crate::runtime::domains::services::perf::net(true, false, 6 + name.len() as u64);
+                if matches!(name, playback::PLAY | playback::STOP) {
+                    let at = match server.prop(r, "TimePosition") {
+                        Some(Variant::Float64(t)) => t,
+                        _ => 0.0,
+                    };
+                    client.apply_playback(c, name, at);
+                    return;
+                }
                 client.apply_sound_event(c, name);
             }
         }
@@ -3885,6 +3895,69 @@ mod tests {
         }
         drop(w);
         c.dispatch();
+    }
+
+    /// A server's AudioPlayer is heard where the server is: Play and Stop, a
+    /// TimePosition and an asset set later, a replay of one that ended, and a
+    /// client that joins in the middle. The client's own Play stays its own.
+    #[test]
+    fn a_servers_audio_player_plays_on_its_clients() {
+        use crate::runtime::domains::media::tests_store_tone;
+        for (id, secs) in [("9900013001", 2.0), ("9900013002", 0.2)] {
+            tests_store_tone(&format!("rbxassetid://{id}"), secs);
+        }
+        let (s, c, mut map) = pair();
+        let mut run = |frames: usize, server: &str| {
+            s.lua.load(server).exec().unwrap();
+            for _ in 0..frames {
+                s.step(1.0 / 60.0);
+                sync(&s, &c, &mut map, false);
+                c.step(1.0 / 60.0);
+            }
+        };
+        let near = |rt: &Runtime, want: f64| {
+            let (on, at): (bool, f64) = rt.lua.load("local p = workspace.P return p.IsPlaying, p.TimePosition").eval().unwrap();
+            assert!(on && (at - want).abs() < 0.06, "playing {on} at {at}, wanted {want}");
+        };
+        let playing = |rt: &Runtime| rt.lua.load("return workspace.P.IsPlaying").eval::<bool>().unwrap();
+        run(3, "p = Instance.new('AudioPlayer') p.Name = 'P' p.Asset = 'rbxassetid://9900013001' p.Parent = workspace");
+        assert!(!playing(&c));
+        c.lua.load("starts = 0 workspace.P:GetPropertyChangedSignal('IsPlaying'):Connect(function() if workspace.P.IsPlaying then starts += 1 end end)").exec().unwrap();
+        run(12, "p:Play()");
+        near(&c, 0.2);
+        run(3, "p:Play()");
+        near(&c, 0.25);
+        assert_eq!(c.lua.load("return starts").eval::<i32>().unwrap(), 1, "one Play starts it once");
+        run(3, "p.TimePosition = 1.5");
+        near(&c, 1.55);
+        run(3, "p:Stop()");
+        assert!(!playing(&c));
+        run(3, "p:Play()");
+        near(&c, 1.6);
+        // A client that joins now starts there too.
+        let (doc, _) = initial_client(s.world_mut().unwrap().d(), "late".into());
+        let late = Runtime::new().unwrap();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        late.enter(w);
+        late.bind_globals().unwrap();
+        late.step(1.0 / 60.0);
+        near(&late, 1.6);
+        // Its own Play and Stop don't reach the server or the others.
+        late.lua.load("workspace.P:Stop()").exec().unwrap();
+        run(2, "");
+        near(&s, 1.65);
+        near(&c, 1.65);
+        // A new asset replaces the loaded one, and plays again after its end
+        // though the client's copy hasn't heard its last samples.
+        run(2, "p:Stop() p.TimePosition = 0 p.Asset = 'rbxassetid://9900013002'");
+        assert!((c.lua.load("return workspace.P.TimeLength").eval::<f64>().unwrap() - 0.2).abs() < 1e-6);
+        run(3, "p:Play()");
+        c.lua.load("workspace.P.TimePosition = 0").exec().unwrap();
+        s.lua.load("p.Ended:Once(function() p:Play() end)").exec().unwrap();
+        run(14, "");
+        near(&s, 0.07);
+        near(&c, 0.07);
     }
 
     #[test]

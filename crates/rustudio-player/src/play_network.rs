@@ -6618,6 +6618,42 @@ mod parallel_solo_parity_tests {
         assert_eq!(pair.host.run_luau(Side::Server, check), None);
     }
 
+    /// A server's AudioPlayer, playing since before the guest joined and then
+    /// stopped, moved and played again, is where the server's is.
+    #[test]
+    fn a_guest_follows_the_servers_audio_player() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        let kb = PlayKeyboard::unfocused();
+        let make = r#"
+            p = Instance.new("AudioPlayer")
+            p.Name = "P"
+            p.Asset = "rbxasset://sounds/action_swim.mp3"
+            p.TimePosition = 1
+            p.Parent = workspace
+            p:Play()
+            _G.p = p
+        "#;
+        let mut run = |code: &str, frames: usize| {
+            assert_eq!(pair.host.run_luau(Side::Server, code), None);
+            for _ in 0..frames {
+                pair.step(&kb);
+            }
+            // (the server's, passed to the guest's check)
+            let at = r#"local p = workspace.P error(string.format("%s %.3f", tostring(p.IsPlaying), p.TimePosition), 0)"#;
+            let read = |e: Option<String>| -> (bool, f64) {
+                let e = e.expect("the state");
+                let at = e.trim().rsplit(' ').next().unwrap().parse().unwrap();
+                (e.contains("true"), at)
+            };
+            (read(pair.host.run_luau(Side::Server, at)), read(pair.guest_game.run_luau(Side::Client, at)))
+        };
+        for (code, on) in [(make, true), ("_G.p:Stop()", false), ("_G.p.TimePosition = 3", false), ("_G.p:Play()", true)] {
+            let (server, guest) = run(code, 20);
+            assert_eq!((server.0, guest.0), (on, on), "{code}");
+            assert!((server.1 - guest.1).abs() < 0.15, "{code}: server at {}, guest at {}", server.1, guest.1);
+        }
+    }
+
     #[test]
     fn parallel_solo_guest_plays_autoplay_and_server_triggered_sounds() {
         let mut pair = LocalSoloPair::new(|doc| {

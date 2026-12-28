@@ -12449,6 +12449,7 @@ fn call_method_routed(
                                 inst.name = name;
                                 inst.properties = props;
                                 domains::anim::reset_cloned_humanoid(inst);
+                                domains::media::playback::reset_cloned(inst);
                                 w.dm().mark_tree(old_ref);
                                 w.structure_changed = true;
                                 Some(old_ref)
@@ -12527,11 +12528,15 @@ fn call_method_routed(
                 let has_assets = w.editable_budget.has_assets();
                 let arch_key = rustudio_core::ukey!("Archivable");
                 let mut objects = Vec::new();
+                let mut playing = Vec::new();
                 let skip: Vec<Ref> = w
                     .d()
                     .dom
                     .descendants_of(r)
                     .inspect(|i| {
+                        if domains::media::playback::is_playing(i) {
+                            playing.push(i.referent());
+                        }
                         if has_assets {
                             for (&key, v) in &i.properties {
                                 if let Variant::Content(c) = v {
@@ -12561,6 +12566,11 @@ fn call_method_routed(
                 }
                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                     domains::anim::reset_cloned_humanoid(inst);
+                }
+                for x in playing {
+                    if let Some(inst) = w.dm().dom.get_by_ref_mut(x) {
+                        domains::media::playback::reset_cloned(inst);
+                    }
                 }
                 w.structure_changed = true;
             }
@@ -20846,6 +20856,11 @@ impl Runtime {
     }
 
     fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool) {
+        match domains::media::playback::prop_arrived(&self.lua, r, name, &v) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(e) => report(&self.lua, &e),
+        }
         // A Humanoid's Health from the server fires HealthChanged here. Died
         // comes with the Dead state (REE
         // tools/parity/expected/loopback/humanoid_replication.txt, "rootless"
@@ -21092,6 +21107,14 @@ impl Runtime {
         }
         // (a networked guest's replica gets it next: PlayPeer::sound_events)
         w.record(RepOp::Event(r, name));
+    }
+
+    /// Replication: a server script's Play or Stop of an AudioPlayer, with the
+    /// TimePosition the server's was at (domains/media_playback.rs).
+    pub fn apply_playback(&self, r: Ref, name: &'static str, at: f64) {
+        if let Err(e) = domains::media::playback::arrived(&self.lua, r, name, at) {
+            report(&self.lua, &e);
+        }
     }
 
     /// Replication: reparents as the server did (fires ChildAdded etc.).

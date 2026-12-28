@@ -5,6 +5,7 @@ use super::*;
 use rbx_dom_weak::{Ustr, WeakDom};
 use rustudio_core::doc::{Mark, Marks, Reader};
 use rustudio_core::{terrain::Voxels, terrain_store};
+use rustudio_engine::runtime::domains::media::playback;
 use rustudio_engine::runtime::{domains::players_chat::Outgoing as ChatLine, RemoteMsg, Xfer};
 use serde::{Deserialize, Serialize};
 
@@ -775,9 +776,11 @@ impl Publisher {
 }
 
 /// The replicated events carried across the Play wire (`Change::Event`):
-/// Sound transport events and a server script's `Player.Character` write
-/// marker (`Runtime::apply_sound_event`).
-const PLAY_EVENTS: [&str; 5] = ["Played", "Paused", "Resumed", "Stopped", "CharacterWrite"];
+/// Sound transport events, a server script's `Player.Character` write
+/// marker (`Runtime::apply_sound_event`) and its AudioPlayer Play and Stop
+/// (`Runtime::apply_playback`).
+const PLAY_EVENTS: [&str; 7] =
+    ["Played", "Paused", "Resumed", "Stopped", "CharacterWrite", playback::PLAY, playback::STOP];
 
 /// Puts a publication's replicated events after the instances it makes or moves
 /// and before its property writes, so a guest's Sound fires `Played` before

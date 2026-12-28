@@ -49,6 +49,8 @@ pub mod default_listener;
 pub mod dsp;
 #[path = "media_misc.rs"]
 mod misc;
+#[path = "media_playback.rs"]
+pub mod playback;
 #[path = "media_video.rs"]
 pub mod video;
 
@@ -663,6 +665,13 @@ fn pcm_store(id: &str, p: Arc<Pcm>) {
             cache.insert_unbounded(id, p);
         }
     }
+}
+
+/// `secs` of a 440 Hz tone (mono, 48 kHz, 0.5) as the decoded asset `id`.
+#[cfg(test)]
+pub(crate) fn tests_store_tone(id: &str, secs: f64) {
+    let tone = |i: usize| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin();
+    pcm_store(id, Arc::new(Pcm { rate: 48000, chans: vec![(0..(secs * 48000.0) as usize).map(tone).collect()] }));
 }
 
 enum Got {
@@ -1295,55 +1304,13 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 _ => return Ok(false),
             };
             let v = lua_to_variant(key, value, ty, en, existing.as_ref())?;
-            let uri = match &v {
-                Variant::String(s) => s.clone(),
-                Variant::ContentId(c) => c.as_str().to_string(),
-                Variant::Content(c) => c.as_uri().unwrap_or("").to_string(),
-                _ => String::new(),
-            };
-            {
-                let mut w = world(lua)?;
-                if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
-                    i.properties.insert(ustr("Asset"), Variant::String(uri.clone()));
-                    i.properties.insert(ustr("AssetId"), Variant::ContentId(uri.clone().into()));
-                    i.properties.insert(
-                        ustr("AudioContent"),
-                        Variant::Content(if uri.is_empty() {
-                            rbx_dom_weak::types::Content::none()
-                        } else {
-                            rbx_dom_weak::types::Content::from(uri.clone())
-                        }),
-                    );
-                }
-                w.dm().mark_prop(r, ustr(canon));
-                w.record(RepOp::Prop(r, canon.to_string()));
-            }
-            {
-                let mut m = media(lua)?;
-                let p = m.players.entry(r).or_default();
-                p.pcm = None;
-                p.loading = None;
-                p.failed = false;
-                p.asset.clear();
-            }
-            {
-                let mut w = world(lua)?;
-                if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
-                    i.properties.insert(ustr("IsReady"), Variant::Bool(false));
-                    i.properties.insert(ustr("TimeLength"), Variant::Float64(0.0));
-                }
-                for prop in ["IsReady", "TimeLength", "AssetId", "Asset", "AudioContent"] {
-                    w.fire(r, "Changed", vec![Value::String(lua.create_string(prop)?)]);
-                    w.fire(r, &format!("Changed:{prop}"), vec![]);
-                }
-            }
-            asset_changed_opts(lua, r, true)?;
+            set_asset(lua, r, canon, uri_of(&v))?;
             Ok(true)
         }
         ("AudioPlayer", "IsPlaying") => {
             ensure_player(lua, r)?;
             let on = matches!(value, Value::Boolean(true));
-            set_playing(lua, r, on)?;
+            script_playing(lua, r, on)?;
             Ok(true)
         }
         ("AudioPlayer", "TimePosition") => {
@@ -1352,21 +1319,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 if n.is_nan() {
                     return Ok(true);
                 }
-                let old = media(lua)?.players.get_mut(&r).map(|p| {
-                    let old = p.pos;
-                    p.pos = if p.playing { n.max(0.0) } else { n };
-                    p.reset_next = false;
-                    old
-                });
-                // The store below signals against the playhead, not the
-                // last value written (REE audio_player: 0 written after a
-                // Stop that kept 0.1 fires "A.Changed TimePosition").
-                if let Some(old) = old {
-                    let mut w = world(lua)?;
-                    if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
-                        i.properties.insert(ustr("TimePosition"), Variant::Float64(old));
-                    }
-                }
+                seek(lua, r, n)?;
             }
             Ok(false)
         }
@@ -2364,11 +2317,94 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
 
 // ----------------------------------------------------------------- players
 
+/// The asset uri a Content-like value names.
+fn uri_of(v: &Variant) -> String {
+    match v {
+        Variant::String(s) => s.clone(),
+        Variant::ContentId(c) => c.as_str().to_string(),
+        Variant::Content(c) => c.as_uri().unwrap_or("").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// An AudioPlayer's asset, written as `canon` (Asset, AssetId and
+/// AudioContent are one property): the old one unloads, the new one loads.
+fn set_asset(lua: &Lua, r: Ref, canon: &str, uri: String) -> mlua::Result<()> {
+    {
+        let mut w = world(lua)?;
+        if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+            i.properties.insert(ustr("Asset"), Variant::String(uri.clone()));
+            i.properties.insert(ustr("AssetId"), Variant::ContentId(uri.clone().into()));
+            i.properties.insert(
+                ustr("AudioContent"),
+                Variant::Content(if uri.is_empty() {
+                    rbx_dom_weak::types::Content::none()
+                } else {
+                    rbx_dom_weak::types::Content::from(uri)
+                }),
+            );
+        }
+        w.dm().mark_prop(r, ustr(canon));
+        w.record(RepOp::Prop(r, canon.to_string()));
+    }
+    {
+        let mut m = media(lua)?;
+        let p = m.players.entry(r).or_default();
+        p.pcm = None;
+        p.loading = None;
+        p.failed = false;
+        p.asset.clear();
+    }
+    {
+        let mut w = world(lua)?;
+        if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+            i.properties.insert(ustr("IsReady"), Variant::Bool(false));
+            i.properties.insert(ustr("TimeLength"), Variant::Float64(0.0));
+        }
+        for prop in ["IsReady", "TimeLength", "AssetId", "Asset", "AudioContent"] {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string(prop)?)]);
+            w.fire(r, &format!("Changed:{prop}"), vec![]);
+        }
+    }
+    asset_changed_opts(lua, r, true)
+}
+
+/// A TimePosition written to an AudioPlayer moves its playhead. The store
+/// that follows signals against the playhead, not the last value written
+/// (REE audio_player: 0 written after a Stop that kept 0.1 fires
+/// "A.Changed TimePosition").
+fn seek(lua: &Lua, r: Ref, n: f64) -> mlua::Result<()> {
+    let old = media(lua)?.players.get_mut(&r).map(|p| {
+        let old = p.pos;
+        p.pos = if p.playing { n.max(0.0) } else { n };
+        p.reset_next = false;
+        old
+    });
+    if let Some(old) = old {
+        playback::set_position(&mut *world(lua)?, r, old);
+    }
+    Ok(())
+}
+
+/// A script's Play or Stop: this side's playback, and on a server its
+/// clients' (playback.rs).
+fn script_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<()> {
+    let before = media(lua)?.players.get(&r).is_some_and(|p| p.playing);
+    set_playing(lua, r, on)?;
+    if before != on {
+        let pos = media(lua)?.players.get(&r).map_or(0.0, |p| p.pos);
+        playback::note_playback(lua, r, on, pos)?;
+    }
+    Ok(())
+}
+
 fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let settled = media(lua)?.players.get(&r).map(|p| (p.pcm.is_some() || p.loading.is_some(), p.failed));
     match settled {
         None => {
-            media(lua)?.players.insert(r, PlayerState::default());
+            let joined = playback::joined_at(lua, r)?;
+            let state = PlayerState { playing: joined.is_some(), pos: joined.unwrap_or(0.0), ..Default::default() };
+            media(lua)?.players.insert(r, state);
             // A player from a file or a Clone: its asset loads now (once in
             // the DataModel).
             asset_changed(lua, r)?;
@@ -2578,7 +2614,7 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
     if let Some(at) = crate::ltypes::num(&arg(args, 1)) {
         if at > mixer_now(lua)? {
             if play {
-                set_playing(lua, r, true)?;
+                script_playing(lua, r, true)?;
             }
             let mut m = media(lua)?;
             let id = m.next_action;
@@ -2587,7 +2623,7 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
             return Ok(one(crate::lua_int(id)));
         }
     }
-    set_playing(lua, r, play)?;
+    script_playing(lua, r, play)?;
     Ok(one(Value::Nil))
 }
 
@@ -3647,6 +3683,14 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
             m.players.remove(&r);
         }
     }
+    {
+        let mut w = world(lua)?;
+        if playback::is_copied(&w) {
+            for (&r, p) in media(lua)?.players.iter().filter(|(_, p)| p.playing) {
+                playback::set_position(&mut w, r, p.pos);
+            }
+        }
+    }
     for r in ended {
         // IsPlaying goes false with its Changed, then Ended (REE
         // audio_player "A.Changed IsPlaying", "A.Ended n=0").
@@ -3832,6 +3876,10 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
                 }
             }
         }
+    }
+    #[cfg(test)]
+    if let Some(st) = &speakers {
+        render_tests::hear(st);
     }
     if side_out && (device || speakers.is_some()) {
         let mut inter = Vec::with_capacity((n - drop) * 2);
@@ -4089,6 +4137,10 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "media_render_tests.rs"]
+mod render_tests;
 
 #[cfg(test)]
 mod curve_tests {
