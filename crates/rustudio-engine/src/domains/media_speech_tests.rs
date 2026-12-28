@@ -117,7 +117,7 @@ fn a_failure_is_told_and_not_repeated() {
         r#"print(tts:LoadAsync()) tts:Play() for _ = 1, 20 do task.wait() end print(tts:LoadAsync(), tts.IsLoaded)"#,
     ))
     .until_done();
-    assert!(out.iter().any(|l| l == "Failed to load text to speech: the text filter refused it"), "{out:?}");
+    assert!(out.iter().any(|l| l == "Failed to load text to speech: the text filter refused it: error FilteredText"), "{out:?}");
     assert!(out.iter().any(|l| l == "Enum.AssetFetchStatus.Failure false"), "{out:?}");
     assert_eq!(server.requests().len(), 1);
 }
