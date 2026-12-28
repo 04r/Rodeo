@@ -2041,6 +2041,63 @@ pub(crate) mod tests {
         assert!(out.by_ref().take(2048).any(|v| v.abs() > 0.001));
     }
 
+    /// A compressor with a SideChain turns its sound down by how loud the
+    /// other one is, whatever its own level, and lets go when that stops.
+    #[test]
+    fn audio_side_chain_ducks_under_another_sound() {
+        let (mixer, mut out) = rodio::mixer::mixer(ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap());
+        let mut a = Audio::with_mixer(mixer);
+        let sound = |meter: u64, pan: f32, effects| Settings { pan: Some(pan), meter: Some(meter), effects, gain: 1.0 };
+        let duck = dsp::Effect {
+            id: 1,
+            kind: "CompressorSoundEffect".into(),
+            p: vec![-40.0, 40.0, 0.01, 0.01, 0.0],
+            side: Some(7702),
+        };
+        // The music on the left, the voice on the right.
+        for (key, effects, pan) in [(7701, vec![duck], -1.0), (7702, vec![], 1.0)] {
+            a.configure(key, vec![], sound(key, pan, effects));
+            let secs = if key == 7702 { 0.5 } else { 3.0 };
+            a.play(key, wav(secs, 8000), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        }
+        let mut left = |secs: f64| -> f32 {
+            let block: Vec<f32> = out.by_ref().take((secs * 48000.0) as usize * 2).collect();
+            block.chunks(2).skip(block.len() / 4).map(|f| f[0].abs()).fold(0.0, f32::max)
+        };
+        let ducked = left(0.4);
+        left(0.4);
+        let free = left(0.4);
+        assert!(free > 0.02 && ducked < free * 0.2, "{ducked} while the voice plays, {free} after");
+    }
+
+    /// An unplugged device leaves the sounds running silently, and the next
+    /// one plays them from where they are, through their group again.
+    #[test]
+    fn audio_moves_to_the_next_device() {
+        let speakers = || rodio::mixer::mixer(ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap());
+        let loud = |out: &mut rodio::mixer::MixerSource| out.by_ref().take(4096).any(|v| v.abs() > 0.001);
+        let (tx, rx) = mpsc::channel();
+        let mut a = Audio::silent();
+        a.out = Output::Opening { rx, waited: true };
+        let (first, mut first_out) = speakers();
+        tx.send(Ok(first)).unwrap();
+        a.play(1, wav(2.0, 8000), 0.5, 1.0, true, 0.5, Region::default()).unwrap();
+        let group = |gain: f32| vec![(7, Settings { gain, ..Default::default() })];
+        a.configure(1, group(1.0), Settings::default());
+        assert!(loud(&mut first_out));
+        tx.send(Err("unplugged".into())).unwrap();
+        assert!(a.poll_finished().is_empty());
+        assert!(a.sounds[&1].player.is_none() && a.is_playing(1) && !a.available());
+        let (next, mut next_out) = speakers();
+        tx.send(Ok(next)).unwrap();
+        assert!(a.poll_finished().is_empty());
+        a.configure(1, group(1.0), Settings::default());
+        assert!(a.position(1) >= 0.5 && loud(&mut next_out));
+        a.configure(1, group(0.0), Settings::default());
+        next_out.by_ref().take(9600).for_each(drop);
+        assert!(!loud(&mut next_out), "its group still turns it down");
+    }
+
     #[test]
     fn audio_device_path_with_test_mixer() {
         let rate = 8000u32;
@@ -2301,8 +2358,7 @@ pub(crate) mod tests {
             Settings {
                 gain: 1.0,
                 pan: Some(0.0),
-                effects: vec![],
-            },
+                effects: vec![], meter: None },
         );
         a.play(2, wav(0.5, dsp::RATE), 1.0, 1.0, false, 0.0, Region::default())
             .unwrap();
@@ -2349,11 +2405,9 @@ pub(crate) mod tests {
                 effects: vec![dsp::Effect {
                     id: 99,
                     kind: "ReverbSoundEffect".into(),
-                    p: vec![2.0, 1.0, 1.0, -6.0, 0.0],
-                }],
-            },
+                    p: vec![2.0, 1.0, 1.0, -6.0, 0.0], side: None }], meter: None },
         );
-        let grp = (20, Settings { gain: 0.5, pan: None, effects: vec![] });
+        let grp = (20, Settings { gain: 0.5, pan: None, effects: vec![], meter: None });
         a.configure(7, vec![amb, grp.clone()], Settings::default());
         assert_eq!(a.buses[&20].parent, 10);
         // Disable AmbientReverb: group 20 reparents to master (0) and unused reverb bus 10 is retired.

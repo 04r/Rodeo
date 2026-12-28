@@ -168,6 +168,76 @@ fn a_wind_synthesizer_is_where_its_position_says() {
     assert!(high > ground * 1.8, "{high} {ground}");
 }
 
+/// Stop(atTime) ends the sound on that very frame of the block it falls in,
+/// and IsPlaying turns false once the time has passed.
+#[test]
+fn stop_at_a_time_ends_on_its_frame() {
+    tests_store_tone("rbxassetid://9900014003", 5.0);
+    let rt = client("");
+    // (the mixer's clock: this test's own, a frame of 800 at a time)
+    run(
+        &rt,
+        r#"
+        now = 100
+        out = node("AudioDeviceOutput")
+        p = node("AudioPlayer", { Asset = "rbxassetid://9900014003" })
+        wire(p, out)
+        "#,
+    );
+    let os: Table = rt.lua.globals().get("os").unwrap();
+    let mine = rt.lua.create_table().unwrap();
+    for pair in os.pairs::<Value, Value>() {
+        let (k, v) = pair.unwrap();
+        mine.raw_set(k, v).unwrap();
+    }
+    mine.raw_set("clock", rt.lua.load("return now").into_function().unwrap()).unwrap();
+    rt.lua.globals().raw_set("os", mine).unwrap();
+    let step = |frames: usize| -> Vec<f32> {
+        let mut all = Vec::new();
+        for _ in 0..frames {
+            all.extend(listen(&rt, 1).into_iter().next().unwrap_or_else(|| vec![0.0; 800]));
+            run(&rt, "now += 1 / 60");
+        }
+        all
+    };
+    step(3);
+    run(&rt, "p:Play()");
+    step(2);
+    // 2,000 frames from the next one: the middle of the third block.
+    run(&rt, "p:Stop(now - 4294967296 + 2000 / 48000)");
+    let heard = step(3);
+    assert!(rt.lua.load("return p.IsPlaying").eval::<bool>().unwrap(), "until its time has passed");
+    let last = heard.iter().rposition(|s| s.abs() > 1e-6).unwrap() + 1;
+    assert!((1998..=2000).contains(&last), "the last frame heard is {last}");
+    step(1);
+    let (on, at): (bool, f64) = rt.lua.load("return p.IsPlaying, p.TimePosition").eval().unwrap();
+    assert!(!on && (at - (2.0 / 60.0 + 2000.0 / 48000.0)).abs() < 1e-4, "{on} {at}");
+}
+
+/// GetWaveformAsync waits for the asset it is asked about, and gives up on
+/// one that can't load.
+#[test]
+fn a_waveform_waits_for_its_asset() {
+    let rt = client(
+        r#"
+        got = {}
+        local function ask(name, id)
+            local p = node("AudioPlayer", { AutoLoad = false, Asset = id })
+            task.spawn(function() got[name] = p:GetWaveformAsync(NumberRange.new(0, 1), 100) end)
+        end
+        ask("sound", "rbxasset://sounds/action_swim.mp3")
+        ask("none", "rbxasset://sounds/there_is_no_such_sound.mp3")
+        "#,
+    );
+    let len = |name: &str| rt.lua.load(format!("return got.{name} and #got.{name} or -1")).eval::<i32>().unwrap();
+    assert_eq!(len("sound"), -1);
+    for _ in 0..200 {
+        rt.step(DT);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((len("sound"), len("none")), (100, 0));
+}
+
 /// A surround device gets the graph's own channels, a stereo one the fold.
 #[test]
 fn a_surround_device_plays_every_channel() {
@@ -191,6 +261,27 @@ fn a_surround_device_plays_every_channel() {
     };
     assert_eq!(levels(Some(6)), [0.0, 0.0, 0.0, 0.0, 0.5, 0.0]);
     assert_eq!(levels(None), [0.5, 0.0]);
+}
+
+/// The three wind profiles are different sounds: Whistle is a tone, Foliage
+/// has its energy high up, Turbulence low down.
+#[test]
+fn wind_profiles_sound_different() {
+    let shape = |profile: u32| {
+        let block = dsp::Wind::default().render(48000, 20.0, profile, 1.0);
+        let spectrum = dsp::spectrum(&block, 32768);
+        let hz = 48000.0 / (2.0 * spectrum.len() as f32);
+        let total: f32 = spectrum.iter().map(|s| s * s).sum();
+        let over = |from: f32| spectrum.iter().enumerate().filter(|(i, _)| *i as f32 * hz > from).map(|(_, s)| s * s).sum::<f32>() / total;
+        let peak = spectrum.iter().map(|s| s * s).fold(0.0, f32::max) / total;
+        (over(2000.0), peak, rms(&block[0]))
+    };
+    let [turbulence, whistle, foliage] = [0, 1, 2].map(shape);
+    assert!(foliage.0 > 0.7 && turbulence.0 < 0.3 && whistle.0 < 0.3, "{turbulence:?} {whistle:?} {foliage:?}");
+    assert!(whistle.1 > 2.0 * turbulence.1, "{turbulence:?} {whistle:?}");
+    for p in [whistle, foliage] {
+        assert!((0.3..3.0).contains(&(p.2 / turbulence.2)), "as loud as the others: {turbulence:?} {p:?}");
+    }
 }
 
 /// In Edit mode a plugin's graph sounds, and the place's own audio doesn't,

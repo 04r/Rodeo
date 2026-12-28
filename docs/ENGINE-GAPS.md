@@ -79,6 +79,10 @@ are estimates. Windows and browser decoding and browser audio output remain open
 | AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
 | Audio objects a plugin makes in Edit mode | **done**: they sound; the place's own stay silent |
 | Output device | **done**: reopened after a failed start, an unplugged device or a changed default, away from the game thread. Surround devices play every channel of AudioPlayers and stream writers; an AudioListener renders stereo |
+| AudioPlayer:Stop(atTime), GetWaveformAsync | **done**: the stop ends on its frame; the waveform waits for the asset |
+| AudioWindSynthesizer.Profile and its height | the three profiles sound different; how they sound is an estimate |
+| AudioSearchParams.Title | sent as the artist and album are; not checked against the service |
+| CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 

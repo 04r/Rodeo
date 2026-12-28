@@ -944,13 +944,21 @@ pub fn wind_at_height(y: Option<f32>) -> f32 {
 }
 
 /// AudioWindSynthesizer: filtered noise whose loudness and brightness follow
-/// the wind speed (Workspace.GlobalWind); Profile changes the gust pattern.
+/// the wind speed (Workspace.GlobalWind). Profile (Enum.WindSoundProfile):
+/// Turbulence is a low rush with fast swells, Whistle a tone in a softer
+/// rush that rises with the wind, Foliage the rustle of leaves. (Studio's
+/// names; the sounds are estimates.)
 #[derive(Default)]
 pub struct Wind {
     seed: u32,
     lp: [f32; 2],
     gust: f32,
     t: f32,
+    /// Whistle's tone, or Foliage's highpass.
+    tone: Chain,
+    /// Foliage: how strong the rustle is now, and what it moves to.
+    rustle: [f32; 2],
+    rustle_left: usize,
 }
 
 impl Wind {
@@ -974,7 +982,44 @@ impl Wind {
             self.gust = gust;
             *o = self.lp[1] * 3.0 * s * gust * volume;
         }
+        match profile {
+            1 => self.whistle(&mut out, s, volume),
+            2 => self.foliage(&mut out, s, volume),
+            _ => {}
+        }
         vec![out]
+    }
+
+    fn white(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+    }
+
+    fn whistle(&mut self, rush: &mut [f32], s: f32, volume: f32) {
+        let wobble = 0.08 * (self.t * 0.9).sin() + 0.04 * (self.t * 2.3).sin();
+        let hz = (mech::WIND_WHISTLE_HZ[0] + mech::WIND_WHISTLE_HZ[1] * s) * (1.0 + wobble);
+        self.tone.set(vec![Biquad::rbj("bandpass", hz, mech::WIND_WHISTLE_Q, 0.0)]);
+        let mut tone = vec![(0..rush.len()).map(|_| self.white()).collect::<Vec<f32>>()];
+        self.tone.run(&mut tone);
+        for (o, t) in rush.iter_mut().zip(&tone[0]) {
+            *o = 0.2 * *o + t * mech::WIND_WHISTLE_GAIN * 0.3 * s * volume;
+        }
+    }
+
+    fn foliage(&mut self, rush: &mut [f32], s: f32, volume: f32) {
+        self.tone.set(vec![Biquad::rbj("highpass", mech::WIND_FOLIAGE_HZ, FRAC_1_SQRT_2, 0.0)]);
+        let mut leaves = vec![(0..rush.len()).map(|_| self.white()).collect::<Vec<f32>>()];
+        self.tone.run(&mut leaves);
+        let glide = 1.0 / (mech::WIND_FOLIAGE_RUSTLE_SECS * RATE);
+        for (o, l) in rush.iter_mut().zip(&leaves[0]) {
+            if self.rustle_left == 0 {
+                self.rustle_left = (mech::WIND_FOLIAGE_RUSTLE_SECS * RATE) as usize;
+                self.rustle[1] = self.white().abs();
+            }
+            self.rustle_left -= 1;
+            self.rustle[0] += (self.rustle[1] - self.rustle[0]) * glide * 4.0;
+            *o = 0.12 * *o + l * mech::WIND_FOLIAGE_GAIN * self.rustle[0] * s * volume;
+        }
     }
 }
 

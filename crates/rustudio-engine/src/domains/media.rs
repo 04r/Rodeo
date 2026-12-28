@@ -400,6 +400,9 @@ struct PlayerState {
     playing: bool,
     reset_next: bool,
     failed: bool,
+    /// Stop(atTime) falls in the block being rendered: how many of its
+    /// frames still play.
+    cut: Option<usize>,
 }
 
 #[derive(Default)]
@@ -465,6 +468,8 @@ pub struct Media {
     carry: f64,
     actions: Vec<Action>,
     next_action: i64,
+    /// Mixer time up to which the graph is rendered (`graph_time`).
+    rendered_to: f64,
     /// Last SoundId seen for each Sound, including failed and empty ids.
     sound_assets: HashMap<Ref, String>,
     /// Sounds whose SoundId is probing duration for Sound.Loaded / TimeLength.
@@ -513,6 +518,7 @@ impl Default for Media {
             carry: 0.0,
             actions: Vec::new(),
             next_action: 0,
+            rendered_to: f64::NEG_INFINITY,
             sound_assets: HashMap::new(),
             sound_loads: HashMap::new(),
             loudness_loads: HashMap::new(),
@@ -1244,6 +1250,17 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 _ => 0,
             }))
         }
+        // (AudioSubType's old name)
+        ("AudioSearchParams", "AudioSubtype") => {
+            let v = match world(lua)?.d().prop(r, "AudioSubType") {
+                Some(Variant::Enum(e)) => e.to_u32(),
+                _ => 1,
+            };
+            match crate::ltypes::LEnumItem::from_value("AudioSubType", v) {
+                Some(i) => Some(crate::ltypes::enum_value(lua, i)?),
+                None => None,
+            }
+        }
         ("AudioSearchParams", "SortType") => {
             let v = world(lua)?.d().prop(r, "SortType");
             let item = match v {
@@ -1310,6 +1327,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             };
             let v = lua_to_variant(key, value, ty, en, existing.as_ref())?;
             set_asset(lua, r, canon, uri_of(&v))?;
+            Ok(true)
+        }
+        ("AudioSearchParams", "AudioSubtype") => {
+            let v = lua_to_variant(key, value, VariantType::Enum, Some("AudioSubType"), None)?;
+            store_prop(lua, r, "AudioSubType", v)?;
             Ok(true)
         }
         ("AudioPlayer", "IsPlaying") => {
@@ -1381,6 +1403,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
         ("Wire", "SourceInstance" | "TargetInstance" | "SourceName" | "TargetName")
             | ("AudioPlayer", "Asset" | "AudioContent" | "IsPlaying" | "TimePosition")
             | ("Sound", "SoundId" | "AudioContent" | "MaxDistance")
+            | ("AudioSearchParams", "AudioSubtype")
     ) || CLAMPS.iter().any(|(c, p, _, _)| *c == class && *p == key)
         || misc::write_acts(class, key)
 }
@@ -1389,18 +1412,26 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(Media::default());
     // *Async members yield on the task scheduler as Studio's do: they run,
     // then the calling thread waits a frame before getting the result.
-    for name in ASYNC {
+    // (a waveform waits for its asset)
+    let waits = lua.create_function(waveform_waits)?;
+    for &name in ASYNC {
         let n = name.to_string();
         let raw = lua.create_function(move |lua, args: MultiValue| {
             rustudio_core::bench::api_timed("call", &n, || checked(lua, call_method(lua, &n, args)))
         })?;
         let f = crate::cmeta::method(lua, name, Some(raw), None, None)?;
-        let maker: mlua::Function = lua
-            .load(
+        let maker: mlua::Function = if name == "GetWaveformAsync" {
+            lua.load(
+                "local f, waits = ... return function(self, ...) while waits(self) do task.wait() end \
+                 local r = table.pack(f(self, ...)) task.wait() return table.unpack(r, 1, r.n) end",
+            )
+        } else {
+            lua.load(
                 "local f = ... return function(...) local r = table.pack(f(...)) task.wait() return table.unpack(r, 1, r.n) end",
             )
-            .into_function()?;
-        let y: mlua::Function = maker.call(f)?;
+        }
+        .into_function()?;
+        let y: mlua::Function = maker.call((f, waits.clone()))?;
         if let Some(mut c) = lua.app_data_mut::<Cache>() {
             c.overrides.insert(name, y);
         }
@@ -2673,8 +2704,20 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
 /// within a frame true").
 fn mixer_now(lua: &Lua) -> mlua::Result<f64> {
     const BLOCK: f64 = 1024.0 / 48000.0;
-    let secs: f64 = lua.globals().get::<Table>("os")?.get::<Function>("clock")?.call(())?;
-    Ok((secs / BLOCK).floor() * BLOCK - 4_294_967_296.0)
+    Ok((clock(lua)? / BLOCK).floor() * BLOCK - MIXER_EPOCH)
+}
+
+const MIXER_EPOCH: f64 = 4_294_967_296.0;
+
+fn clock(lua: &Lua) -> mlua::Result<f64> {
+    lua.globals().get::<Table>("os")?.get::<Function>("clock")?.call(())
+}
+
+/// The mixer time of the next frame the graph renders. It runs with the
+/// frames rendered, a device's queue ahead of the clock, and starts over
+/// from the clock after a gap.
+fn graph_time(m: &Media, now: f64) -> f64 {
+    if (m.rendered_to - now).abs() <= MAX_STEP_FRAMES as f64 / dsp::RATE as f64 + 0.1 { m.rendered_to } else { now }
 }
 
 fn cancel(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -2687,16 +2730,37 @@ fn cancel(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     Ok(one(Value::Boolean(m.actions.len() != before)))
 }
 
-/// GetWaveformAsync(timeRange, samples): the asset's samples at evenly spaced
-/// times over the range (clamped to the asset), at most 8192 . Not
-/// loaded yet: an empty table.
+/// Whether GetWaveformAsync still waits for `v`'s asset. One nothing has
+/// loaded yet (AutoLoad off) loads for it.
+fn waveform_waits(lua: &Lua, v: Value) -> mlua::Result<bool> {
+    let Some(r) = opt_inst(&v) else { return Ok(false) };
+    if class_of(world(lua)?.d(), r) != "AudioPlayer" {
+        return Ok(false);
+    }
+    ensure_player(lua, r)?;
+    let idle = media(lua)?.players.get(&r).filter(|p| p.pcm.is_none() && p.loading.is_none() && !p.failed).map(|p| p.asset.clone());
+    if let Some(id) = idle {
+        if !id.trim().is_empty() && in_dm(world(lua)?.d(), r) {
+            finish_load(lua, r, start_load(&id, false))?;
+        }
+    }
+    Ok(media(lua)?.players.get(&r).is_some_and(|p| p.loading.is_some()))
+}
+
 fn waveform(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     ensure_player(lua, r)?;
+    let pcm = media(lua)?.players.get(&r).and_then(|p| p.pcm.clone());
+    waveform_table(lua, pcm, args)
+}
+
+/// GetWaveformAsync(timeRange, samples): the asset's samples at evenly spaced
+/// times over the range (clamped to the asset), at most 8192. Without an
+/// asset (none, or it failed to load): an empty table.
+fn waveform_table(lua: &Lua, pcm: Option<Arc<Pcm>>, args: &MultiValue) -> mlua::Result<MultiValue> {
     let range = opt_ud::<crate::ltypes::LNumberRange>(&arg(args, 1))
         .ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
     let n = crate::ltypes::num(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
     let n = (n.max(0.0) as usize).min(8192);
-    let pcm = media(lua)?.players.get(&r).and_then(|p| p.pcm.clone());
     let t = lua.create_table()?;
     if let Some(p) = pcm {
         let len = p.len_secs();
@@ -2729,7 +2793,7 @@ fn render_player(d: &Document, r: Ref, p: &PlayerState, n: usize) -> Option<Buf>
     let step = speed / dsp::RATE as f64;
     let rate = pcm.rate as f64;
     let frames = pcm.chans[0].len();
-    for i in 0..n {
+    for i in 0..p.cut.map_or(n, |c| c.min(n)) {
         if looping && t >= lr.1 {
             t = lr.0 + (t - lr.1) % (lr.1 - lr.0).max(1e-6);
         } else if !looping && t >= play.1 {
@@ -3325,9 +3389,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let due: Vec<Action> = if media(lua)?.actions.is_empty() {
         Vec::new()
     } else {
-        let t = mixer_now(lua)?;
+        let t = clock(lua)? - MIXER_EPOCH;
         let mut m = media(lua)?;
-        let (due, keep): (Vec<Action>, Vec<Action>) = std::mem::take(&mut m.actions).into_iter().partition(|a| a.at <= t);
+        // (a Stop once its time has passed and is rendered up to)
+        let to = graph_time(&m, t).min(t);
+        let (due, keep): (Vec<Action>, Vec<Action>) = std::mem::take(&mut m.actions).into_iter().partition(|a| a.at <= to);
         m.actions = keep;
         due
     };
@@ -3486,6 +3552,22 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             (0, (n as usize).min(MAX_STEP_FRAMES))
         }
     };
+    if !lists.players.is_empty() {
+        let now = clock(lua)? - MIXER_EPOCH;
+        let mut m = media(lua)?;
+        let m = &mut *m;
+        let from = graph_time(m, now);
+        m.rendered_to = from + n as f64 / dsp::RATE as f64;
+        for p in m.players.values_mut() {
+            p.cut = None;
+        }
+        for a in m.actions.iter().filter(|a| !a.play && a.at < m.rendered_to) {
+            if let Some(p) = m.players.get_mut(&a.target) {
+                let frames = ((a.at - from) * dsp::RATE as f64).round().max(0.0) as usize;
+                p.cut = Some(p.cut.map_or(frames, |c| c.min(frames)));
+            }
+        }
+    }
     if n > 0 {
         let _scope = rustudio_core::bench::scope("media_render");
         render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio)?;
@@ -3712,7 +3794,7 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 p.pos = play.0;
             }
             let speed = pd(d, r, "PlaybackSpeed", 1.0).max(0.0);
-            p.pos += dt * speed;
+            p.pos += p.cut.map_or(dt, |c| dt.min(c as f64 / dsp::RATE as f64)) * speed;
             if pb(d, r, "Looping", false) {
                 let lr = loop_region(d, r, play);
                 let span = (lr.1 - lr.0).max(1e-6);

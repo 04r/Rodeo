@@ -92,12 +92,17 @@ pub struct Effect {
     pub id: u64,
     pub kind: String,
     pub p: Vec<f32>,
+    /// CompressorSoundEffect.SideChain: whose level it follows (that Sound's
+    /// or SoundGroup's `Settings::meter`), instead of its own input's.
+    pub side: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub gain: f32,
     pub pan: Option<f32>,
     pub effects: Vec<Effect>,
+    /// The Sound or SoundGroup this is, for a compressor that follows it.
+    pub meter: Option<u64>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -105,9 +110,61 @@ impl Default for Settings {
             gain: 1.,
             pan: None,
             effects: vec![],
+            meter: None,
         }
     }
 }
+
+/// The level of a Sound or SoundGroup some compressor follows, set by its
+/// source for each frame. All sources of a device are pulled frame by
+/// frame together, so it is at most a frame old.
+#[derive(Default)]
+struct Level {
+    peak: AtomicU32,
+    /// Moves with every frame: a paused or finished source's stands still.
+    frame: AtomicU32,
+}
+
+/// The followed levels by meter id: empty (and never looked into) while no
+/// compressor has a SideChain.
+static LEVELS: Mutex<Vec<(u64, std::sync::Weak<Level>)>> = Mutex::new(Vec::new());
+static FOLLOWED: AtomicU32 = AtomicU32::new(0);
+
+/// The level `id` sets, made for the compressor that asks for it.
+fn follow(id: u64) -> Arc<Level> {
+    let mut all = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(_, l)| l.strong_count() > 0);
+    if let Some(l) = all.iter().find(|(i, _)| *i == id).and_then(|(_, l)| l.upgrade()) {
+        return l;
+    }
+    let level = Arc::new(Level::default());
+    all.push((id, Arc::downgrade(&level)));
+    FOLLOWED.fetch_add(1, Ordering::Release);
+    level
+}
+
+fn followed(id: u64) -> Option<Arc<Level>> {
+    let all = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().find(|(i, _)| *i == id).and_then(|(_, l)| l.upgrade())
+}
+
+/// A compressor's hold on the level it follows.
+struct Side {
+    level: Arc<Level>,
+    seen: u32,
+    still: u32,
+}
+
+impl Side {
+    fn peak(&mut self) -> f32 {
+        let frame = self.level.frame.load(Ordering::Relaxed);
+        self.still = if frame == self.seen { self.still.saturating_add(1) } else { 0 };
+        self.seen = frame;
+        // (a few frames of slack for the order the sources are pulled in)
+        if self.still > 8 { 0.0 } else { f32::from_bits(self.level.peak.load(Ordering::Relaxed)) }
+    }
+}
+
 pub type Control = Arc<Mutex<Settings>>;
 pub fn db(v: f32) -> f32 {
     10f32.powf(v / 20.)
@@ -139,6 +196,7 @@ struct State {
     low: [f32; 2],
     high: [f32; 2],
     phase: f32,
+    side: Option<Side>,
 }
 impl State {
     fn new(spec: Effect) -> Self {
@@ -161,7 +219,15 @@ impl State {
             low: [0.; 2],
             high: [0.; 2],
             phase: 0.,
+            side: None,
         }
+        .sided()
+    }
+    /// Follows the level its spec names, with the hold it has when that
+    /// stays the same.
+    fn sided(mut self) -> Self {
+        self.side = self.spec.side.map(|id| Side { level: follow(id), seen: 0, still: u32::MAX });
+        self
     }
     fn process(&mut self, mut x: [f32; 2]) -> [f32; 2] {
         let p = &self.spec.p;
@@ -224,7 +290,11 @@ impl State {
                 }
             }
             "CompressorSoundEffect" => {
-                let peak = x[0].abs().max(x[1].abs()).max(1e-12);
+                let peak = match &mut self.side {
+                    Some(side) => side.peak(),
+                    None => x[0].abs().max(x[1].abs()),
+                }
+                .max(1e-12);
                 let seconds = if peak > self.env {
                     v(2, 0.1)
                 } else {
@@ -420,6 +490,10 @@ pub struct Process<S> {
     step_pan_r: f32,
     ramp_left: u32,
     initialized: bool,
+    /// The level a compressor follows here, and how many were followed when
+    /// it was last looked up.
+    level: Option<Arc<Level>>,
+    followed: u32,
 }
 impl<S> Process<S> {
     pub fn new(inner: S, control: Control, continuous: bool) -> Self {
@@ -445,6 +519,8 @@ impl<S> Process<S> {
             step_pan_r: 0.0,
             ramp_left: 0,
             initialized: false,
+            level: None,
+            followed: 0,
         }
     }
     pub fn tagged(mut self, key: u64) -> Self {
@@ -479,8 +555,9 @@ impl<S: Source> Iterator for Process<S> {
                             .position(|s| s.spec.id == e.id && s.spec.kind == e.kind)
                         {
                             let mut state = old.remove(i);
+                            let same_side = state.spec.side == e.side;
                             state.spec = e.clone();
-                            state
+                            if same_side { state } else { state.sided() }
                         } else {
                             State::new(e.clone())
                         }
@@ -518,6 +595,11 @@ impl<S: Source> Iterator for Process<S> {
                 self.step_pan_r = (target_pan_r - self.cur_pan_r) * inv;
                 self.ramp_left = BLOCK;
             }
+            let followers = FOLLOWED.load(Ordering::Acquire);
+            if followers != self.followed || settings.meter != self.settings.meter {
+                self.followed = followers;
+                self.level = settings.meter.and_then(followed);
+            }
             self.settings = settings;
         }
         let left = match self.inner.next() {
@@ -548,6 +630,10 @@ impl<S: Source> Iterator for Process<S> {
             ];
         }
         x = x.map(|s| s * self.cur_gain);
+        if let Some(level) = &self.level {
+            level.peak.store(x[0].abs().max(x[1].abs()).to_bits(), Ordering::Relaxed);
+            level.frame.fetch_add(1, Ordering::Relaxed);
+        }
         self.energy += x.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
         self.peak = self.peak.max(x[0].abs()).max(x[1].abs());
         if self.frames % RATE == RATE - 1 {
@@ -710,8 +796,7 @@ mod tests {
         let mut s = State::new(Effect {
             id: 1,
             kind: "EchoSoundEffect".into(),
-            p: vec![0.01, 0.5, 0., 0.],
-        });
+            p: vec![0.01, 0.5, 0., 0.], side: None });
         assert_eq!(s.process([1.; 2]), [1.; 2]);
         for _ in 1..480 {
             assert_eq!(s.process([0.; 2]), [0.; 2]);
@@ -727,8 +812,7 @@ mod tests {
         let mut s = State::new(Effect {
             id: 1,
             kind: "CompressorSoundEffect".into(),
-            p: vec![-20., 2., 0.01, 0.1, 0.],
-        });
+            p: vec![-20., 2., 0.01, 0.1, 0.], side: None });
         let mut y = [0.; 2];
         for _ in 0..48000 {
             y = s.process([1.; 2]);
@@ -740,8 +824,7 @@ mod tests {
         let mut s = State::new(Effect {
             id: 1,
             kind: "ReverbSoundEffect".into(),
-            p: vec![1.5, 1., 0.9, 0., -80.],
-        });
+            p: vec![1.5, 1., 0.9, 0., -80.], side: None });
         s.process([1.; 2]);
         let mut energy = 0.;
         for _ in 0..RATE * 5 {
@@ -757,15 +840,13 @@ mod tests {
         let mut bypass = State::new(Effect {
             id: 1,
             kind: "DistortionSoundEffect".into(),
-            p: vec![0.0],
-        });
+            p: vec![0.0], side: None });
         assert_eq!(bypass.process([0.25, -0.5]), [0.25, -0.5]);
 
         let mut mild = State::new(Effect {
             id: 2,
             kind: "DistortionSoundEffect".into(),
-            p: vec![0.25],
-        });
+            p: vec![0.25], side: None });
         let q = mild.process([0.01, -0.01]);
         assert!(q[0] > 0.01 && q[0] < 0.02, "quiet tail must not blow up: {q:?}");
         let m = mild.process([0.25, -0.25]);
@@ -774,8 +855,7 @@ mod tests {
         let mut heavy = State::new(Effect {
             id: 3,
             kind: "DistortionSoundEffect".into(),
-            p: vec![0.95],
-        });
+            p: vec![0.95], side: None });
         let h = heavy.process([0.25, -1.0]);
         assert!(h[0] > m[0] && h[0] <= 1.0 && h[1] >= -1.0 && h[1] < -0.99, "{h:?}");
     }
@@ -845,8 +925,7 @@ mod tests {
         let mut s = State::new(Effect {
             id: 1,
             kind: "ReverbSoundEffect".into(),
-            p: vec![10.0, 1.0, 1.0, -7.4, 0.0],
-        });
+            p: vec![10.0, 1.0, 1.0, -7.4, 0.0], side: None });
         let mut peak = 0.0f32;
         for i in 0..RATE * 2 {
             let v = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / RATE as f32).sin();
