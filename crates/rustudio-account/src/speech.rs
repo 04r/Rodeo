@@ -73,6 +73,9 @@ mod requests {
         "RequestContextError",
         "AssetPublishError",
         "NotEnoughQuota",
+        "AlreadyGenerating",
+        "InternalServerError",
+        "TooManyDigits",
     ];
     const TRANSCRIBE: &[&str] = &[
         "NoError",
@@ -163,25 +166,27 @@ mod requests {
     fn by_code(code: &str, names: &[&str]) -> Failure {
         let known = code.parse::<usize>().ok().and_then(|n| names.get(n).copied());
         let name = known.unwrap_or(code);
-        let error = known.map_or_else(|| format!("error {code}"), |name| format!("error {code} ({name})"));
         if name == "NotEnoughQuota" {
             return Failure::Limited(None);
         }
+        // (for speech-to-text Studio's Output has the bare name)
+        let is_heard = names == TRANSCRIBE;
+        let error = match known {
+            Some(name) if !is_heard => format!("error {code} ({name})"),
+            Some(name) => name.into(),
+            None if is_heard => code.into(),
+            None => format!("error {code}"),
+        };
         // (the service's own trouble may pass; the rest is about what was sent)
         if name.contains("ServerError") || name == "RequestContextError" {
             return Failure::Unavailable(error);
         }
         let why = match name {
+            _ if is_heard => return Failure::Refused(error),
             "FilteredText" | "FilteredAudio" => "the text filter refused it",
             "TooLong" => "it is too long",
             "InvalidVoiceId" => "there is no such VoiceId",
-            "InvalidUser" if names == TRANSCRIBE => {
-                return Failure::Refused(format!("Roblox refused it for this account or place: {error}. Unpublished places are refused in Studio too."));
-            }
             "InvalidUser" => "Roblox refused it for this account or place",
-            "InvalidUniverse" => "Roblox does not accept this experience: it has to be published, with Enable Microphone on in its settings",
-            "Illegible" => "no words could be made out",
-            "FeatureNotAvailable" => "Roblox does not offer it here",
             _ => return Failure::Refused(error),
         };
         Failure::Refused(format!("{why}: {error}"))
@@ -253,12 +258,13 @@ mod tests {
         };
         let refused = |f: &Failure, name: &str| matches!(f, Failure::Refused(m) if m.contains(name));
         let (spoken, heard) = answer(2);
-        assert!(refused(&spoken, "error 2 (InvalidText)") && refused(&heard, "error 2 (InvalidUser)"), "{spoken} / {heard}");
+        assert!(refused(&spoken, "error 2 (InvalidText)") && heard == Failure::Refused("InvalidUser".into()), "{spoken} / {heard}");
         let (spoken, heard) = answer(9);
         assert!(refused(&spoken, "error 9 (SpeedTooSlow)") && heard == Failure::Limited(None), "{spoken} / {heard}");
-        assert_eq!(answer(17), (Failure::Limited(None), Failure::Refused("error 17".into())));
+        assert_eq!(answer(17), (Failure::Limited(None), Failure::Refused("17".into())));
         assert_eq!(answer(13).0, Failure::Unavailable("error 13 (ModelServerError)".into()));
-        assert_eq!(answer(6).1, Failure::Unavailable("error 6 (ModelServerError)".into()));
+        assert_eq!(answer(6).1, Failure::Unavailable("ModelServerError".into()));
+        assert!(refused(&answer(20).0, "error 20 (TooManyDigits)"));
     }
 
     #[test]

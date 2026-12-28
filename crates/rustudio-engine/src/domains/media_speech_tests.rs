@@ -297,6 +297,22 @@ fn recordings_are_sent_in_order_and_their_texts_joined() {
 }
 
 #[test]
+fn a_refusal_reads_as_in_studio() {
+    let server = server(|_| MockReply::json(200, r#"{"errorCode":2}"#));
+    let _signed = Signed::at(Some(&server));
+    gate::set_place(unsaved());
+    gate::answer(&unsaved(), Answer::Allow);
+    let game = Game::new(&ear("say(1)"));
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end && !game.said("SpeechToText") {
+        game.0.step(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let out = game.lines();
+    assert!(out.iter().any(|l| l == "SpeechToText : request failed InvalidUser"), "{out:?}");
+}
+
+#[test]
 fn a_long_speech_is_cut_and_short_noises_are_dropped() {
     let mut ear = Ear::default();
     let mut out = VecDeque::new();
@@ -461,7 +477,7 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
         }
     }
     assert!(detected, "VoiceDetected should trigger from fake microphone");
-    // Speak a little longer than TRANSCRIBE_MIN_VOICE_S, then go silent to end the clip.
+    // Speak a little longer than TRANSCRIBE_MIN_CLIP_S, then go silent to end the clip.
     for _ in 0..45 {
         game.0.step(1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(16));

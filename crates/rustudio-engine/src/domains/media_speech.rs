@@ -505,7 +505,7 @@ fn send_and_receive(lua: &Lua, r: Ref) -> mlua::Result<()> {
             store_prop(lua, r, "Text", Variant::String(text))
         }
         Some(Err(why)) => {
-            world(lua)?.output.push((Level::Error, format!("Speech-to-text failed: {why}")));
+            world(lua)?.output.push((Level::Error, format!("SpeechToText : request failed {why}")));
             Ok(())
         }
         _ => Ok(()),
@@ -606,9 +606,11 @@ impl Ear {
     }
 
     fn finish(&mut self, out: &mut VecDeque<Vec<f32>>) {
-        let least = if self.goes_on { START } else { frames(mech::TRANSCRIBE_MIN_VOICE_S) };
         let clip = std::mem::take(&mut self.clip);
-        if std::mem::take(&mut self.speech) >= least {
+        let speech = std::mem::take(&mut self.speech);
+        // (the rest of a cut speech may be one short word)
+        let is_enough = if self.goes_on { speech >= START } else { clip.len() >= frames(mech::TRANSCRIBE_MIN_CLIP_S) * FRAME };
+        if is_enough {
             out.push_back(clip);
         }
     }
