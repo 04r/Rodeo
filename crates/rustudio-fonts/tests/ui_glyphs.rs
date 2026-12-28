@@ -51,6 +51,8 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                         // The Output stack marker and zero-width space are stripped before display.
                             | ("runtime.rs" | "ui_shots.rs", '\u{2063}')
                             | ("script_editor.rs", '\u{200b}')
+                        // Invisible characters taken out of a place's name before it is shown.
+                            | ("speech_prompt.rs", '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
                         // DateTime ja-jp locale data (runtime script output, not editor UI text).
                             | ("ltypes.rs", '\u{4E00}'..='\u{9FFF}')
                         // Roblox's breakable-space class in GUI text truncation (a character test, never drawn).
