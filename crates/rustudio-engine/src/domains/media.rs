@@ -476,6 +476,10 @@ pub struct Media {
     pub misc: misc::MiscState,
     /// The client's default listener is settled (media_default.rs).
     default_listener: bool,
+    /// Edit mode: the audio nodes and wires this session's scripts (plugins)
+    /// made, or were told to play. Only those sound; the place's own stay
+    /// silent until Play.
+    edit_made: rustc_hash::FxHashSet<Ref>,
     /// Deferred `Wire.Changed("Connected")` events fired on the next audio step (`audio_wires`).
     later_connected: Vec<Ref>,
     /// Deferred `WiringChanged(false)` on the remaining end when one end left the DataModel.
@@ -515,6 +519,7 @@ impl Default for Media {
             sound_prefetch_rev: 0,
             misc: Default::default(),
             default_listener: false,
+            edit_made: Default::default(),
             later_connected: Vec::new(),
             later_apart: Vec::new(),
         }
@@ -2103,6 +2108,35 @@ pub fn on_parent_changed(
     Ok(())
 }
 
+/// A script made `root` (Instance.new, Clone): in Edit mode its audio nodes
+/// are a plugin's.
+pub fn script_made(lua: &Lua, root: Ref) -> mlua::Result<()> {
+    let w = world(lua)?;
+    if w.mode != RunMode::Edit {
+        return Ok(());
+    }
+    let is_audio = |c: &str| c == "Wire" || WIRABLE.contains(&c);
+    let made: Vec<Ref> = w.d().dom.descendants_of(root).filter(|i| is_audio(&i.class)).map(|i| i.referent()).collect();
+    if !made.is_empty() {
+        if let Some(mut m) = lua.app_data_mut::<Media>() {
+            m.edit_made.extend(made);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `r` may sound by itself (AutoPlay, a wind synthesizer): always
+/// in a running place, in Edit mode only what a plugin made.
+fn sounds_alone(w: &World, m: &Media, r: Ref) -> bool {
+    w.mode != RunMode::Edit || m.edit_made.contains(&r)
+}
+
+/// `r`'s AutoPlay, where it may start by itself.
+fn auto_plays(lua: &Lua, r: Ref) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    Ok(pb(w.d(), r, "AutoPlay", false) && sounds_alone(&w, &*media(lua)?, r))
+}
+
 /// Finds wires and audio nodes in the DataModel (at most once per frame
 /// unless `force`): wires made by Clone or loaded from a file are only seen
 /// this way.
@@ -2164,11 +2198,14 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
     // stored id is compared in place, without a copy). On incremental scans,
     // only check Sounds touched by a Tree or SoundId mark instead of walking
     // every Sound in the place four times a second.
+    // (Edit mode loads only the Sounds something touches: `touch_sound`.)
+    let edit = world(lua)?.mode == RunMode::Edit;
     let changed: Vec<(Ref, String)> = {
         let w = world(lua)?;
         let d = w.d();
         let m = media(lua)?;
         let candidates: &[Ref] = match dirty_sounds.as_deref() {
+            _ if edit => &[],
             Some(list) => list,
             None => &sounds,
         };
@@ -2390,6 +2427,9 @@ fn seek(lua: &Lua, r: Ref, n: f64) -> mlua::Result<()> {
 /// clients' (playback.rs).
 fn script_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<()> {
     let before = media(lua)?.players.get(&r).is_some_and(|p| p.playing);
+    if on && world(lua)?.mode == RunMode::Edit {
+        media(lua)?.edit_made.insert(r);
+    }
     set_playing(lua, r, on)?;
     if before != on {
         let pos = media(lua)?.players.get(&r).map_or(0.0, |p| p.pos);
@@ -2418,7 +2458,7 @@ fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
             let defer = !asset_held(lua, r)?;
             asset_changed_opts(lua, r, defer)?;
             let started = media(lua)?.players.get(&r).is_some_and(|p| p.loading.is_some() && !p.playing);
-            if started && pb(world(lua)?.d(), r, "AutoPlay", false) {
+            if started && auto_plays(lua, r)? {
                 set_playing(lua, r, true)?;
             }
         }
@@ -2511,8 +2551,7 @@ fn finish_load(lua: &Lua, r: Ref, got: Got) -> mlua::Result<()> {
             };
             store_prop(lua, r, "IsReady", Variant::Bool(true))?;
             store_prop(lua, r, "TimeLength", Variant::Float64(len))?;
-            let auto = autoplay && pb(world(lua)?.d(), r, "AutoPlay", false);
-            if auto {
+            if autoplay && auto_plays(lua, r)? {
                 set_playing(lua, r, true)?;
             }
         }
@@ -3097,7 +3136,11 @@ fn stream_write(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue
     let bufs = stream_buffers(args, "AudioStreamWriter:Write", chans)?;
     let data: Vec<Vec<u8>> = bufs.iter().map(|b| b.to_vec()).collect();
     let frames = data.iter().map(|b| b.len() / 4).min().unwrap_or(0);
+    let edit = world(lua)?.mode == RunMode::Edit;
     let mut m = media(lua)?;
+    if edit {
+        m.edit_made.insert(r);
+    }
     let q = m.writers.entry(r).or_default();
     if q.len() != chans {
         *q = vec![VecDeque::new(); chans];
@@ -3235,13 +3278,20 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 && m.loudness_loads.is_empty()
                 && m.nodes.is_empty()
                 && m.sounds.is_empty()
+                && m.edit_made.is_empty()
+                && !misc::busy(&m)
         };
         if idle {
             return Ok(());
         }
-    } else {
+        let w = world(lua)?;
+        media(lua)?.edit_made.retain(|r| w.d().exists(*r));
+    }
+    let plugin_graph = !media(lua)?.edit_made.is_empty();
+    if !edit || plugin_graph {
         // Scripts' own wires / players register as they're touched; a full scan
-        // (files, Clone, replication) runs 4× a second.
+        // (files, Clone, replication) runs 4× a second. In Edit mode it runs
+        // while a plugin has audio of its own.
         let due = {
             let now = world(lua)?.time;
             now - media(lua)?.scanned_at >= 0.25
@@ -3373,7 +3423,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 .iter()
                 .copied()
                 .filter(|r| match m.players.get(r) {
-                    None => true,
+                    None => sounds_alone(&w, &m, *r),
                     Some(p) => {
                         let active = p.pcm.is_some() || p.loading.is_some();
                         if !active && p.failed {
@@ -3423,6 +3473,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             && !w.input.audio_muted
             && w.play_peer.is_none()
             && (frame_audio || lists.has_output())
+            && (!edit || plugin_graph)
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
     let (drop, n) = match demand {
@@ -3985,7 +4036,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
             let (on, vol, profile) = {
                 let w = world(lua)?;
                 let d = w.d();
-                (pb(d, node, "Enabled", true), pf(d, node, "Volume", 1.0), pe(d, node, "Profile", 0))
+                (pb(d, node, "Enabled", true) && sounds_alone(&w, &*media(lua)?, node), pf(d, node, "Volume", 1.0), pe(d, node, "Profile", 0))
             };
             if on {
                 let height = frame_cached(ctx, node)?.map(|f| f.pos.y);

@@ -967,3 +967,8 @@ mod tests {
     }
 }
 
+/// Whether anything of these classes still loads or plays (Edit mode steps
+/// the audio only while something does).
+pub fn busy(_: &super::Media) -> bool {
+    false
+}

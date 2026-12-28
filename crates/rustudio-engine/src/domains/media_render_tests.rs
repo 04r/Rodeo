@@ -168,6 +168,53 @@ fn a_wind_synthesizer_is_where_its_position_says() {
     assert!(high > ground * 1.8, "{high} {ground}");
 }
 
+/// In Edit mode a plugin's graph sounds, and the place's own audio doesn't,
+/// not even when the plugin's wakes the graph up.
+#[test]
+fn edit_mode_plays_what_plugins_made() {
+    use rbx_dom_weak::InstanceBuilder;
+    tests_store_tone("rbxassetid://9900014004", 5.0);
+    HEARD.take();
+    let rt = Runtime::new().unwrap();
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let mut add = |class: &str, props: Vec<(&str, Variant)>| {
+        let b = props.into_iter().fold(InstanceBuilder::new(class), |b, (k, v)| b.with_property(k, v));
+        doc.dom.insert(ws, b)
+    };
+    let asset = || Variant::String("rbxassetid://9900014004".into());
+    let theirs = add("AudioPlayer", vec![("Asset", asset()), ("AutoPlay", Variant::Bool(true))]);
+    let wind = add("AudioWindSynthesizer", vec![("Enabled", Variant::Bool(true))]);
+    let out = add("AudioDeviceOutput", vec![]);
+    for from in [theirs, wind] {
+        add("Wire", vec![("SourceInstance", Variant::Ref(from)), ("TargetInstance", Variant::Ref(out))]);
+    }
+    let mut w = World::new(doc, RunMode::Edit);
+    w.side = Side::Server;
+    rt.enter(w);
+    rt.bind_globals().unwrap();
+    run(&rt, SETUP);
+    run(&rt, "workspace.GlobalWind = Vector3.new(40, 0, 0)");
+    let loud = |code: &str| {
+        run(&rt, code);
+        listen(&rt, 20);
+        listen(&rt, 3).first().map_or(0.0, |c| rms(c))
+    };
+    assert_eq!(loud("assert(workspace.AudioPlayer.IsReady ~= nil)"), 0.0, "read by a plugin");
+    let make = r#"
+        mine = node("AudioPlayer", { Asset = "rbxassetid://9900014004", Name = "Mine" })
+        speakers = node("AudioDeviceOutput")
+        fader = node("AudioFader", { Volume = 0.5 })
+        wire(mine, fader)
+        wire(fader, speakers)
+    "#;
+    assert_eq!(loud(make), 0.0, "made, not played");
+    let on = loud("mine:Play()");
+    // (0.5 tone, 0.5 fader, mono to stereo)
+    assert!((on - 0.5 * 0.5 * 0.5).abs() < 0.01, "only the plugin's: {on}");
+    assert_eq!(loud("mine:Destroy() speakers:Destroy() fader:Destroy()"), 0.0);
+}
+
 /// A Clone of a playing AudioPlayer, alone or inside of something, is silent
 /// until it is played.
 #[test]
