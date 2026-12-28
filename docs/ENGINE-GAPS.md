@@ -75,12 +75,12 @@ are estimates. Windows and browser video decoding remain open.
 |---|---|
 | SoundService.DefaultListenerLocation | **done**: Roblox's CoreScripts make the listener where they are installed; without them the client makes the same AudioListener, Wire and AudioDeviceOutput itself |
 | AudioPlayer Play, Stop, TimePosition and Asset from server scripts | **done**: they reach every client and guest, late joiners included; each side renders its own copy, so sides run a little apart |
-| PositionType and PositionInstance of AudioEmitter, AudioListener and AudioWindSynthesizer | Setting PositionType of an AudioEmitter or AudioListener says in Output that it isn't enabled yet, and they keep the value but stay where their parent is, which matches Studio's observed behaviour. An AudioWindSynthesizer goes to its PositionInstance |
+| PositionType and PositionInstance of AudioEmitter and AudioListener | Setting PositionType of an AudioEmitter or AudioListener says in Output that it isn't enabled yet, and they keep the value but stay where their parent is, which matches Studio's observed behaviour. |
 | AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
 | Audio objects a plugin makes in Edit mode | **done**: they sound; the place's own stay silent |
 | Output device | **done**: reopened after a failed start, an unplugged device or a changed default, away from the game thread. Surround devices play every channel of AudioPlayers and stream writers; an AudioListener renders stereo |
 | AudioPlayer:Stop(atTime), GetWaveformAsync | **done**: the stop ends on its frame; the waveform waits for the asset |
-| AudioWindSynthesizer.Profile and its height | the three profiles sound different; how they sound is an estimate |
+| AudioWindSynthesizer | Its properties work; it makes no sound and logs nothing, which matches Studio's observed behaviour |
 | AudioSearchParams.Title | kept, but not sent with a search; what Studio does with it was not checked in a running Studio |
 | CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
 | SoundService:GetAudioInstances | **done** (RobloxScriptSecurity): returns live `Audio*` instances in the DataModel |

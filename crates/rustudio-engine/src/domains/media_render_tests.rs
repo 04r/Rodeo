@@ -152,28 +152,21 @@ fn echoes_of_a_short_sound_play_out() {
     assert!(m.fx_tail.is_empty() && m.fx.is_empty(), "an idle echo keeps no delay line");
 }
 
-/// A synthesizer up high hears more wind than one on the ground, and one
-/// without a position GlobalWind itself.
+/// AudioWindSynthesizer keeps its properties but makes no sound and says
+/// nothing, which matches Studio's observed behaviour.
 #[test]
-fn a_wind_synthesizer_is_where_its_position_says() {
+fn a_wind_synthesizer_is_silent() {
     let rt = client(
         r#"
-        workspace.GlobalWind = Vector3.new(20, 0, 0)
+        workspace.GlobalWind = Vector3.new(40, 0, 0)
         out = node("AudioDeviceOutput")
-        wind = node("AudioWindSynthesizer", { Enabled = true, Volume = 1 }, node("Folder"))
-        wire(wind, out)
+        wind = node("AudioWindSynthesizer", { Enabled = true, Volume = 1, Profile = Enum.WindSoundProfile.Whistle })
+        wind.PositionType, wind.PositionInstance = Enum.AudioPositionType.Instance, at(0, 50, 0)
+        assert(wire(wind, out).Connected and wind.Profile == Enum.WindSoundProfile.Whistle)
         "#,
     );
-    let mut loud = |code: &str| {
-        run(&rt, code);
-        listen(&rt, 5);
-        rms(&listen(&rt, 30)[0])
-    };
-    let plain = loud("");
-    let ground = loud("wind.PositionType = Enum.AudioPositionType.Instance wind.PositionInstance = at(0, 5, 0)");
-    let high = loud("wind.PositionInstance = at(0, 500, 0)");
-    assert!((ground / plain - 1.0).abs() < 0.3, "{ground} {plain}");
-    assert!(high > ground * 1.8, "{high} {ground}");
+    assert!(listen(&rt, 30).iter().all(|c| rms(c) == 0.0));
+    assert!(world(&rt.lua).unwrap().output.is_empty());
 }
 
 /// Stop(atTime) ends the sound on that very frame of the block it falls in,
@@ -271,27 +264,6 @@ fn a_surround_device_plays_every_channel() {
     assert_eq!(levels(None), [0.5, 0.0]);
 }
 
-/// The three wind profiles are different sounds: Whistle is a tone, Foliage
-/// has its energy high up, Turbulence low down.
-#[test]
-fn wind_profiles_sound_different() {
-    let shape = |profile: u32| {
-        let block = dsp::Wind::default().render(48000, 20.0, profile, 1.0);
-        let spectrum = dsp::spectrum(&block, 32768);
-        let hz = 48000.0 / (2.0 * spectrum.len() as f32);
-        let total: f32 = spectrum.iter().map(|s| s * s).sum();
-        let over = |from: f32| spectrum.iter().enumerate().filter(|(i, _)| *i as f32 * hz > from).map(|(_, s)| s * s).sum::<f32>() / total;
-        let peak = spectrum.iter().map(|s| s * s).fold(0.0, f32::max) / total;
-        (over(2000.0), peak, rms(&block[0]))
-    };
-    let [turbulence, whistle, foliage] = [0, 1, 2].map(shape);
-    assert!(foliage.0 > 0.7 && turbulence.0 < 0.3 && whistle.0 < 0.3, "{turbulence:?} {whistle:?} {foliage:?}");
-    assert!(whistle.1 > 2.0 * turbulence.1, "{turbulence:?} {whistle:?}");
-    for p in [whistle, foliage] {
-        assert!((0.3..3.0).contains(&(p.2 / turbulence.2)), "as loud as the others: {turbulence:?} {p:?}");
-    }
-}
-
 /// In Edit mode a plugin's graph sounds, and the place's own audio doesn't,
 /// not even when the plugin's wakes the graph up.
 #[test]
@@ -308,17 +280,13 @@ fn edit_mode_plays_what_plugins_made() {
     };
     let asset = || Variant::String("rbxassetid://9900014004".into());
     let theirs = add("AudioPlayer", vec![("Asset", asset()), ("AutoPlay", Variant::Bool(true))]);
-    let wind = add("AudioWindSynthesizer", vec![("Enabled", Variant::Bool(true))]);
     let out = add("AudioDeviceOutput", vec![]);
-    for from in [theirs, wind] {
-        add("Wire", vec![("SourceInstance", Variant::Ref(from)), ("TargetInstance", Variant::Ref(out))]);
-    }
+    add("Wire", vec![("SourceInstance", Variant::Ref(theirs)), ("TargetInstance", Variant::Ref(out))]);
     let mut w = World::new(doc, RunMode::Edit);
     w.side = Side::Server;
     rt.enter(w);
     rt.bind_globals().unwrap();
     run(&rt, SETUP);
-    run(&rt, "workspace.GlobalWind = Vector3.new(40, 0, 0)");
     let loud = |code: &str| {
         run(&rt, code);
         listen(&rt, 20);

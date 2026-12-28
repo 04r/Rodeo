@@ -478,7 +478,6 @@ pub struct Media {
     fx: HashMap<Ref, dsp::Fx>,
     /// Effects (AudioReverb / AudioEcho) that still hold sound to play after their input stops (node -> channels).
     fx_tail: HashMap<Ref, usize>,
-    wind: HashMap<Ref, dsp::Wind>,
     analyzers: HashMap<Ref, AnalyzerState>,
     /// AudioStreamWriter -> frames written and not yet consumed by the graph.
     writers: HashMap<Ref, Ring>,
@@ -531,7 +530,6 @@ impl Default for Media {
             players: HashMap::new(),
             fx: HashMap::new(),
             fx_tail: HashMap::new(),
-            wind: HashMap::new(),
             analyzers: HashMap::new(),
             writers: HashMap::new(),
             readers: HashMap::new(),
@@ -2203,8 +2201,8 @@ pub fn script_made(lua: &Lua, root: Ref) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Whether `r` may sound by itself (AutoPlay, a wind synthesizer): always
-/// in a running place, in Edit mode only what a plugin made.
+/// Whether `r` may load and sound by itself: always in a running place, in
+/// Edit mode only what a plugin made.
 fn sounds_alone(w: &World, m: &Media, r: Ref) -> bool {
     w.mode != RunMode::Edit || m.edit_made.contains(&r)
 }
@@ -3062,10 +3060,8 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
     Ok(MultiValue::new())
 }
 
-/// World frame an emitter / listener / wind synthesizer is at: its parent's (a
-/// part, attachment, camera or model), or for a wind synthesizer with
-/// PositionType Instance its PositionInstance's. An emitter's and a
-/// listener's PositionType doesn't move them (`newindex`; REE
+/// World frame an emitter / listener is at: its parent's (a part, attachment,
+/// camera or model). PositionType doesn't move them (`newindex`; REE
 /// audio_attenuation "instance spot next frame 0.4").
 fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     let target = {
@@ -3074,11 +3070,7 @@ fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
         if !in_dm(d, r) {
             return Ok(None);
         }
-        if class_of(d, r) == "AudioWindSynthesizer" && pe(d, r, "PositionType", 0) == 1 {
-            pref(d, r, "PositionInstance")
-        } else {
-            d.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| !p.is_none())
-        }
+        d.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| !p.is_none())
     };
     let Some(t) = target else { return Ok(None) };
     let class = class_of(world(lua)?.d(), t);
@@ -4190,28 +4182,8 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
             })
         }
         "AudioListener" => render_listener(ctx, node)?,
-        "AudioWindSynthesizer" => {
-            let (on, vol, profile) = {
-                let w = world(lua)?;
-                let d = w.d();
-                (pb(d, node, "Enabled", true) && sounds_alone(&w, &*media(lua)?, node), pf(d, node, "Volume", 1.0), pe(d, node, "Profile", 0))
-            };
-            if on {
-                let height = frame_cached(ctx, node)?.map(|f| f.pos.y);
-                let speed = {
-                    let w = world(lua)?;
-                    let d = w.d();
-                    match d.workspace().and_then(|ws| d.prop(ws, "GlobalWind")) {
-                        Some(Variant::Vector3(v)) => (v.x * v.x + v.y * v.y + v.z * v.z).sqrt(),
-                        _ => 0.0,
-                    }
-                } * dsp::wind_at_height(height);
-                let mut m = media(lua)?;
-                Some(m.wind.entry(node).or_default().render(n, speed, profile, vol))
-            } else {
-                None
-            }
-        }
+        // Silent and without a message, which matches Studio's observed behaviour.
+        "AudioWindSynthesizer" => None,
         "AudioDeviceInput" => voice::output(lua, node, n)?,
         "AudioTextToSpeech" => misc::speech::render(lua, node, n)?,
         // What Write() buffered, this block's share (see "stream pair").

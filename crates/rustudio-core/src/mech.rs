@@ -1555,12 +1555,6 @@ pub const AUDIO_REVERB_EARLY_SECS: f32 = 0.1; // how long they go on
 pub const AUDIO_REVERB_TAIL: f32 = 0.322; // level of the late tail
 pub const AUDIO_REVERB_TAIL_EVENS: f32 = 0.3; // how much of the power a longer DecayTime adds to the tail is taken back (0 none, 1 all)
 pub const AUDIO_REVERB_SPARSE_GAIN: f32 = 1.7; // the tail at the lowest Density against the highest (in between: not measured)
-pub const WIND_WHISTLE_HZ: [f32; 2] = [420.0, 900.0]; // AudioWindSynthesizer Whistle: the tone's pitch in still air and what 40 studs/s of wind adds (estimated)
-pub const WIND_WHISTLE_Q: f32 = 28.0; // how narrow that tone is (estimated)
-pub const WIND_WHISTLE_GAIN: f32 = 24.0; // brings the narrow band back to the other profiles' loudness (estimated)
-pub const WIND_FOLIAGE_HZ: f32 = 2400.0; // AudioWindSynthesizer Foliage: leaves rustle above this (estimated)
-pub const WIND_FOLIAGE_GAIN: f32 = 0.9; // (estimated)
-pub const WIND_FOLIAGE_RUSTLE_SECS: f32 = 0.03; // how long one swell of the rustle lasts (estimated)
 
 // Text-to-speech and speech-to-text (AudioTextToSpeech, AudioSpeechToText).
 pub const SPEECH_TEXT_MAX_CHARS: usize = 300; // longest AudioTextToSpeech.Text (Roblox's docs)
