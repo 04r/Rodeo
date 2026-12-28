@@ -791,6 +791,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         _ => {
             let feat = name_arg(args, name)?;
             let has = match feat.as_str() {
+                // (asked for by Roblox's StarterScript, a CoreScript)
                 "SoundServiceControlsDefaultListenerLocation" => crate::runtime::domains::media::default_listener::is_core_scripts_job(lua),
                 _ => studio_engine_feature(&feat),
             };

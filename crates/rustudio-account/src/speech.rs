@@ -52,8 +52,9 @@ mod requests {
     use super::{Failure, Speech};
     use crate::{Endpoints, Session};
 
-    /// The names of each service's number codes, by number. The two lists
-    /// differ. Estimate: the services don't document their numbers.
+    /// Names for each service's number codes. Roblox doesn't document them;
+    /// only number 2 of speech-to-text was compared with Studio's Output
+    /// (InvalidUser).
     const GENERATE: &[&str] = &[
         "NoError",
         "NullInput",
@@ -99,7 +100,8 @@ mod requests {
         n.to_string().parse::<f64>().map_or(Value::Null, |n| json!(n))
     }
 
-    /// An unpublished place has no universe: the service takes -1 for it.
+    /// An unpublished place has no universe: sent as -1. Text-to-speech worked
+    /// in a local place; Roblox doesn't document it.
     fn universe(id: i64) -> i64 {
         if id < 1 { -1 } else { id }
     }
