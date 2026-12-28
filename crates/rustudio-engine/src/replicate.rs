@@ -3960,6 +3960,41 @@ mod tests {
         near(&c, 0.07);
     }
 
+    /// The same for an AudioTextToSpeech, which each side has spoken itself.
+    #[test]
+    fn a_servers_text_to_speech_plays_on_its_clients() {
+        use crate::speech::tests::{spoken, Signed};
+        let server = rustudio_account::mock::MockServer::start(std::sync::Arc::new(|_| spoken())).unwrap();
+        let _signed = Signed::at(Some(&server));
+        let (s, c, mut map) = pair();
+        let mut run = |frames: usize, code: &str| {
+            s.lua.load(code).exec().unwrap();
+            for _ in 0..frames {
+                s.step(1.0 / 60.0);
+                sync(&s, &c, &mut map, false);
+                c.step(1.0 / 60.0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let playing = |rt: &Runtime| rt.lua.load("return workspace.T.IsPlaying").eval::<bool>().unwrap();
+        run(3, "t = Instance.new('AudioTextToSpeech') t.Name = 'T' t.Text = 'Hello' t.Looping = true t.Parent = workspace");
+        assert!(!playing(&c));
+        run(60, "t:Play()");
+        assert!(playing(&s) && playing(&c));
+        assert!(c.lua.load("return workspace.T.TimeLength == 0.5").eval::<bool>().unwrap());
+        let (doc, _) = initial_client(s.world_mut().unwrap().d(), "late".into());
+        let late = Runtime::new().unwrap();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        late.enter(w);
+        late.bind_globals().unwrap();
+        assert!(playing(&late), "a client that joins now plays it too");
+        run(3, "t:Pause()");
+        assert!(!playing(&s) && !playing(&c));
+        run(3, "t.TimePosition = 0.25");
+        assert_eq!(c.lua.load("return workspace.T.TimePosition").eval::<f64>().unwrap(), 0.25);
+    }
+
     #[test]
     fn retired_remote_arguments_are_weak_and_not_active_routes() {
         let (s, c, mut map) = pair();

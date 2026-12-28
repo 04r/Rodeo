@@ -10,7 +10,16 @@ use rustudio_core::speech::{self, Answer};
 const SETTLE_S: f64 = 0.7;
 
 pub fn show(ctx: &egui::Context) {
+    let mic_is_asking = rustudio_engine::microphone::shared().status().is_asking;
+    show_with(ctx, mic_is_asking);
+}
+
+fn show_with(ctx: &egui::Context, mic_is_asking: bool) {
     let since = egui::Id::new("speech_prompt_since");
+    if mic_is_asking {
+        ctx.data_mut(|d| d.remove::<f64>(since));
+        return;
+    }
     let Some(place) = speech::question() else {
         ctx.data_mut(|d| d.remove::<f64>(since));
         return;
@@ -54,6 +63,13 @@ pub fn show(ctx: &egui::Context) {
 mod tests {
     use super::*;
     use rustudio_core::speech::{Access, Place};
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The question is the process's: one test at a time.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// One frame at `time`, with Escape pressed.
     fn escape(ctx: &egui::Context, time: f64) {
@@ -65,6 +81,7 @@ mod tests {
 
     #[test]
     fn a_keypress_of_the_game_does_not_answer_and_closing_is_a_no() {
+        let _alone = alone();
         speech::allow_run();
         speech::set_place(Place { key: None, name: "Castle".into() });
         speech::ask();
@@ -75,5 +92,42 @@ mod tests {
         escape(&ctx, 3.0);
         assert!(matches!(speech::speech_to_text(), Access::No(_)));
         assert!(speech::question().is_none());
+    }
+
+    #[test]
+    fn waits_while_the_microphone_question_is_open() {
+        let _alone = alone();
+        speech::allow_run();
+        speech::set_place(Place { key: None, name: "Stage".into() });
+        speech::ask();
+        let ctx = egui::Context::default();
+        let run_frame = |time: f64, mic_asking: bool, esc: bool| {
+            let events = if esc {
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| show_with(ui.ctx(), mic_asking));
+            out.textures_delta.clear();
+        };
+        // Even past the settle delay, Escape does not touch speech_prompt while
+        // the microphone dialog owns the screen.
+        run_frame(1.0, true, false);
+        run_frame(3.0, true, true);
+        assert_eq!(speech::speech_to_text(), Access::Ask);
+        assert!(speech::question().is_some());
+        // Once the microphone question is gone, speech_prompt starts fresh and settles.
+        run_frame(4.0, false, false);
+        run_frame(4.2, false, true);
+        assert_eq!(speech::speech_to_text(), Access::Ask);
+        run_frame(5.5, false, true);
+        assert!(matches!(speech::speech_to_text(), Access::No(_)));
     }
 }

@@ -464,3 +464,31 @@ fn simulated_emitters_share_the_frames_rays() {
     rt.step(DT);
     assert_eq!(ext::SOUND_RAYS.get(), 0);
 }
+
+/// A place without AcousticSimulationEnabled saved has it off (existing places
+/// stay as before), and SoundService:GetAudioInstances returns live Audio*
+/// instances for CoreScripts.
+#[test]
+fn new_place_acoustics_are_off_and_get_audio_instances_lists_audio() {
+    let rt = client(
+        r#"
+        local ss = game:GetService("SoundService")
+        assert(ss.AcousticSimulationEnabled == false, "off by default")
+        em = node("AudioEmitter", {}, at(0, 50, -20))
+        ear = node("AudioListener", {}, at(0, 50, 0))
+        out = node("AudioDeviceOutput")
+        wire(ear, out)
+        "#,
+    );
+    ext::SOUND_RAYS.set(0);
+    rt.step(DT);
+    assert_eq!(ext::SOUND_RAYS.replace(0), 0, "no acoustic rays by default");
+    // Game scripts cannot call GetAudioInstances (RobloxScriptSecurity); CoreScripts can.
+    let denied: bool = rt.lua.load("return pcall(function() return game:GetService('SoundService'):GetAudioInstances() end)").eval().unwrap();
+    assert!(!denied, "RobloxScriptSecurity must deny game scripts");
+    let count: usize = crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+        rt.lua.load("return #game:GetService('SoundService'):GetAudioInstances()").eval()
+    })
+    .unwrap();
+    assert_eq!(count, 3, "AudioEmitter, AudioListener, AudioDeviceOutput");
+}

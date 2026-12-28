@@ -46,7 +46,7 @@ fn ask(ctx: &egui::Context) -> Option<bool> {
         ui.label(
             "This place has voice chat. If you allow it, rustudio opens your microphone while you play \
              a place that uses your voice, sends what you say to the other players in the session \
-             and lets the place react to it.",
+             and lets the place react to it. Nothing of it goes to Roblox unless you allow that too.",
         );
         ui.add_space(4.0);
         ui.label(

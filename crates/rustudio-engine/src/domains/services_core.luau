@@ -842,7 +842,6 @@ M["SoundService.GetAudioApiByDefault"] = function() return false end
 M["SoundService.SetAudioApiByDefault"] = function() end
 M["SoundService.GetPeakLevel"] = function() return 0 end
 M["SoundService.GetListenerWorldCFrame"] = function() return CFrame.new() end
-M["SoundService.GetAudioInstances"] = function() return {} end
 M["SoundService.GetSoundMemoryData"] = function() return {} end
 
 ------------------------------------------------------------ MaterialService

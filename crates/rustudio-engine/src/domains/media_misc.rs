@@ -384,7 +384,7 @@ fn voice_enabled(lua: &Lua, uid: i64) -> Result<bool, String> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (lua, uid);
-        return Err("HTTP 401 (Unauthorized)".into());
+        return Err("Voice chat is not available in the web version".into());
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

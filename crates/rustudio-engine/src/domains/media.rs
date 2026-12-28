@@ -1162,6 +1162,7 @@ const OWN_FNS: &[(&str, &str)] = &[
     ("GetUserIdAccessList", "AudioDeviceInput"),
     ("SetUserIdAccessList", "AudioDeviceInput"),
     ("GetMixerTime", "SoundService"),
+    ("GetAudioInstances", "SoundService"),
     ("SetInputDevice", "SoundService"),
 ];
 
@@ -1212,6 +1213,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         "GetMixerTime" if class == "SoundService" => {
             mixer_now(lua).map(|t| one(Value::Number(t)))
         }
+        "GetAudioInstances" if class == "SoundService" => audio_instances(lua),
         // Studio (2026-11, game and command bar alike).
         "SetInputDevice" if class == "SoundService" => Err(rt_err(
             "The current thread cannot call 'SetInputDevice' (lacking capability InternalTest)",
@@ -2722,6 +2724,23 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
     }
     script_playing(lua, r, play)?;
     Ok(one(Value::Nil))
+}
+
+/// SoundService:GetAudioInstances (RobloxScriptSecurity): every Audio*
+/// instance in the DataModel (matching SoundService.AudioInstanceAdded).
+fn audio_instances(lua: &Lua) -> mlua::Result<MultiValue> {
+    refresh(lua, false)?;
+    let refs: Vec<Ref> = media(lua)?
+        .nodes
+        .iter()
+        .filter(|(_, c)| c.starts_with("Audio"))
+        .map(|(r, _)| *r)
+        .collect();
+    let t = lua.create_table_with_capacity(refs.len(), 0)?;
+    for (i, r) in refs.into_iter().enumerate() {
+        t.raw_set(i + 1, inst_value(lua, r)?)?;
+    }
+    Ok(one(Value::Table(t)))
 }
 
 /// SoundService:GetMixerTime: the mixer's clock in whole 1,024-sample blocks

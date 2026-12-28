@@ -594,11 +594,12 @@ pub const OPTS: &[Opt] = &[
         env: "RUSTUDIO_TEAM_CREATE_READ_ONLY",
         kind: OptKind::Bool,
     },
+    #[cfg(not(target_arch = "wasm32"))]
     Opt {
         key: "microphone",
         cat: "Privacy",
         label: "Microphone",
-        desc: "Whether places you play may use your microphone, for voice chat and voice commands. It is only open during Play while a place has a voice for you that isn't muted, and a button over the game shows it and mutes it. Your voice goes to the other players in your rustudio session, never to Roblox.",
+        desc: "Whether places you play may use your microphone, for voice chat and voice commands. It is only open during Play while a place has a voice for you that isn't muted, and a button over the game shows it and mutes it. Your voice goes to the other players in your rustudio session. It goes to Roblox only from a place you also allow to use speech-to-text (Roblox speech services, below).",
         env: "RUSTUDIO_MICROPHONE",
         kind: OptKind::Choice(&[("ask", "Ask the first time"), ("allow", "Allow"), ("deny", "Don't allow")]),
     },
@@ -754,6 +755,7 @@ pub const OPTS: &[Opt] = &[
         env: "RUSTUDIO_KEYMAP",
         kind: OptKind::KeymapPreset,
     },
+    #[cfg(not(target_arch = "wasm32"))]
     Opt {
         key: "text_to_speech",
         cat: "Roblox speech services",
@@ -762,6 +764,7 @@ pub const OPTS: &[Opt] = &[
         env: "RUSTUDIO_TEXT_TO_SPEECH",
         kind: OptKind::Bool,
     },
+    #[cfg(not(target_arch = "wasm32"))]
     Opt {
         key: "speech_to_text",
         cat: "Roblox speech services",
@@ -1787,6 +1790,7 @@ pub enum Permission {
     Denied,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn microphone() -> Permission {
     match performance_value("microphone") {
         "allow" => Permission::Allowed,
@@ -1795,14 +1799,24 @@ pub fn microphone() -> Permission {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn microphone() -> Permission {
+    Permission::Denied
+}
+
 /// The answer to the question asked in Play.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn set_microphone(is_allowed: bool) {
     set("microphone", Some(Value::from(if is_allowed { "allow" } else { "deny" })));
     flush();
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn set_microphone(_is_allowed: bool) {}
+
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
+        #[cfg(not(target_arch = "wasm32"))]
         "microphone" => Shown::Choice(performance_choice("microphone")),
         key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
         "script_cursor" | "vim_cursor" | "vim_insert_cursor" => Shown::Choice(performance_choice(o.key)),
@@ -1851,7 +1865,9 @@ pub fn shown(o: &Opt) -> Shown {
         "addon_icon_pack" => Shown::Text(addon_icon_pack()),
         "addon_font_pack" => Shown::Text(addon_font_pack()),
         "addon_keymap" => Shown::Text(addon_keymap()),
+        #[cfg(not(target_arch = "wasm32"))]
         "text_to_speech" => Shown::Bool(text_to_speech()),
+        #[cfg(not(target_arch = "wasm32"))]
         "speech_to_text" => Shown::Choice(usize::from(!speech_to_text())),
         "project_any_path" => Shown::Bool(project_any_path()),
         "classic_death_sound" => Shown::Bool(classic_death_sound_fetch()),
@@ -1921,15 +1937,27 @@ pub fn bool_default(key: &str) -> bool {
 }
 
 /// Text-to-speech may use Roblox's service (`off` / `0` in the variable: not).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn text_to_speech() -> bool {
     resolve_bool_on_default(env("RUSTUDIO_TEXT_TO_SPEECH").as_deref(), saved("text_to_speech").as_ref())
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn text_to_speech() -> bool {
+    false
+}
+
 /// Places may ask for speech-to-text. The variable can only turn it off: a
 /// yes comes from the person alone (speech.rs).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn speech_to_text() -> bool {
     let off = |v: &str| matches!(v.trim(), "off" | "0" | "false");
     !env("RUSTUDIO_SPEECH_TO_TEXT").is_some_and(|v| off(&v)) && !saved("speech_to_text").is_some_and(|v| v.as_str().is_some_and(off))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn speech_to_text() -> bool {
+    false
 }
 
 /// The dialog writes a value: defaults are removed from the file.

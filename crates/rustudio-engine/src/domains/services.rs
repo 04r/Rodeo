@@ -452,7 +452,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetAudioApiByDefault", "SoundService"),
     ("GetPeakLevel", "SoundService"),
     ("GetListenerWorldCFrame", "SoundService"),
-    ("GetAudioInstances", "SoundService"),
     ("GetSoundMemoryData", "SoundService"),
     ("GetIsMaterialActionAsToolEnabled", "MaterialService"),
     ("GetMaterialOverrideChanged", "MaterialService"),

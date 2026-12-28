@@ -169,6 +169,9 @@ impl Microphone {
     /// A person drives this window. Without this the device is never opened
     /// and nobody is asked.
     pub fn arm(&self) {
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
         lock(&self.state).is_armed = true;
     }
 
@@ -253,12 +256,20 @@ impl Microphone {
             problem: Mutex::default(),
             heard: Mutex::new(Heard { samples: Playout::new(mech::MICROPHONE_DELAY_S), packets: VecDeque::new() }),
         });
-        let (thread, open, sent) = (Arc::clone(&shared), Arc::clone(&self.open), Arc::clone(&self.sent));
-        let spawned = std::thread::Builder::new()
-            .name("rustudio-microphone".into())
-            .spawn(move || thread.run(&*open, &sent));
-        if let Err(e) = spawned {
-            *lock(&shared.problem) = Some(format!("cannot start its thread: {e}"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (thread, open, sent) = (Arc::clone(&shared), Arc::clone(&self.open), Arc::clone(&self.sent));
+            let spawned = std::thread::Builder::new()
+                .name("rustudio-microphone".into())
+                .spawn(move || thread.run(&*open, &sent));
+            if let Err(e) = spawned {
+                *lock(&shared.problem) = Some(format!("cannot start its thread: {e}"));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            *lock(&shared.problem) = Some("not available in the web version".into());
+            shared.is_stopped.store(true, Ordering::Release);
         }
         Capture { user: claim.user, shared }
     }

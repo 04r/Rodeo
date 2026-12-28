@@ -47,6 +47,8 @@ pub struct Voice {
     /// On the server: the players whose microphone is on.
     speaking: HashSet<Ref>,
     is_default_begun: bool,
+    /// The browser version said that it has no microphone.
+    is_web_told: bool,
 }
 
 /// What a client has for the server.
@@ -70,6 +72,7 @@ impl Voice {
             outgoing: Outgoing::default(),
             speaking: HashSet::new(),
             is_default_begun: false,
+            is_web_told: false,
         }
     }
 }
@@ -255,12 +258,7 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         let d = w.d();
         let own: Vec<Ref> = v.inputs.iter().copied().filter(|i| pref(d, *i, "Player") == Some(me)).collect();
         let has_company = players(d).any(|p| p != me);
-        let goes_somewhere = |i: &Ref| {
-            m.endpoint_wires.get(i).into_iter().flatten().any(|wire| {
-                let ends = m.wires.get(wire).filter(|w| w.connected).and_then(|w| w.ends.as_ref());
-                ends.is_some_and(|(source, _, target, _)| source == i && !is_own_mouth(d, me, *i, *target))
-            })
-        };
+        let goes_somewhere = |i: &Ref| reaches_sink(d, &m, me, *i);
         let is_heard = own
             .iter()
             .any(|i| in_dm(d, *i) && !pb(d, *i, "Muted", false) && (has_company || goes_somewhere(i)));
@@ -268,6 +266,10 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         let is_needed = !w.input.audio_muted && (is_heard || has_company && has_hidden_voice(d, &own, me));
         (own, is_needed, has_company)
     };
+    if cfg!(target_arch = "wasm32") && is_needed && !std::mem::replace(&mut voice(lua)?.is_web_told, true) {
+        let why = "AudioDeviceInput and voice chat are not available in the web version";
+        world(lua)?.output.push((rustudio_core::log::Level::Warn, why.into()));
+    }
     let is_open = {
         let mut v = voice(lua)?;
         if is_needed {
@@ -290,6 +292,46 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         is_open
     };
     set_active(lua, &own, |p| (p == me).then_some(is_open))
+}
+
+/// Whether `input` is wired to something that is actually listening (skipping
+/// the player's own mouth and any AudioSpeechToText that is disabled or not
+/// yet allowed, so neither opens the microphone).
+fn reaches_sink(d: &Document, m: &super::Media, me: Ref, input: Ref) -> bool {
+    let mut stack = vec![input];
+    let mut seen = HashSet::new();
+    seen.insert(input);
+    while let Some(cur) = stack.pop() {
+        let outgoing = m.endpoint_wires.get(&cur).into_iter().flatten().filter_map(|wire| {
+            let ends = m.wires.get(wire).filter(|w| w.connected).and_then(|w| w.ends.as_ref())?;
+            (ends.0 == cur).then_some(ends.2)
+        });
+        for target in outgoing {
+            if is_own_mouth(d, me, input, target) {
+                continue;
+            }
+            if d.class_of(target).as_deref() == Some("AudioSpeechToText") {
+                let allowed = matches!(
+                    rustudio_core::speech::speech_to_text(),
+                    rustudio_core::speech::Access::Yes(_)
+                );
+                if pb(d, target, "Enabled", false) && allowed && crate::speech::signed_in() != Some(false) {
+                    return true;
+                }
+                continue;
+            }
+            let has_more = m.endpoint_wires.get(&target).into_iter().flatten().any(|wire| {
+                m.wires.get(wire).filter(|w| w.connected).and_then(|w| w.ends.as_ref()).is_some_and(|e| e.0 == target)
+            });
+            if !has_more {
+                return true;
+            }
+            if seen.insert(target) {
+                stack.push(target);
+            }
+        }
+    }
+    false
 }
 
 /// AudioDeviceInput.Active, which only the engine writes.

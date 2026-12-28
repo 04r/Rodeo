@@ -83,9 +83,11 @@ are estimates. Windows and browser video decoding remain open.
 | AudioWindSynthesizer.Profile and its height | the three profiles sound different; how they sound is an estimate |
 | AudioSearchParams.Title | sent as the artist and album are; not checked against the service |
 | CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
+| SoundService:GetAudioInstances | **done** (RobloxScriptSecurity): returns live `Audio*` instances in the DataModel |
 | AudioDeviceInput, VoiceChatService.UseAudioApi, EnableDefaultVoice and DefaultDistanceAttenuation | **done** between rustudio players ([Voice chat](VOICE-CHAT.md)). Roblox's own voice servers can't be joined. Open: echo cancellation, the browser version |
 | AudioTextToSpeech, AudioSpeechToText and AssetService:CreateAssetAsync (Audio) | **done** on desktop with a signed-in Roblox account (throttled and backed off; Studio Settings > rustudio > Roblox speech services turns text-to-speech off and lists places allowed to send speech; nothing is sent in automated, offline or MCP runs; not available in the browser). Speech detection, silence hold and the 280-character Text window are estimates |
 | Acoustic simulation (SoundService.AcousticSimulationEnabled, OcclusionEnabled, DiffractionEnabled, ReverbEnabled, BasePart.AudioCanCollide) | walls muffle, sound bends around edges and rooms echo, for AudioEmitters heard by AudioListeners. Roblox documents the switches, not the model: how strong each part is, is an estimate. Sounds only get muffled |
+| Browser audio (Audio API graph, Sound effects, Ogg/MP3/WAV/FLAC decoding) | **done** ([WEB.md](WEB.md)): decoded in slices on the page's thread and played through an AudioWorklet (or scheduled buffers on insecure pages). Microphone, voice chat and Roblox speech services are not available in the browser |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 

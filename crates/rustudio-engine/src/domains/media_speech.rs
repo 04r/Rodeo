@@ -173,6 +173,17 @@ fn set_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<bool> {
     Ok(was != on)
 }
 
+/// A client that first sees `r` while the server plays it starts there.
+fn join(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    if media(lua)?.misc.speech.voices.contains_key(&r) {
+        return Ok(());
+    }
+    match playback::joined_at(lua, r)? {
+        Some(pos) => apply_playback(lua, r, true, pos),
+        None => Ok(()),
+    }
+}
+
 /// The server's Play, Pause or TimePosition, on a client.
 pub fn apply_playback(lua: &Lua, r: Ref, playing: bool, pos: f64) -> mlua::Result<()> {
     with_voice(lua, r, |v| v.player.pos = pos.max(0.0))?;
@@ -213,6 +224,7 @@ pub fn prop_get(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Option<Value>> {
     if key == "VoiceDetected" {
         return Ok(Some(Value::Boolean(media(lua)?.misc.speech.listeners.get(&r).is_some_and(|l| l.voice))));
     }
+    join(lua, r)?;
     refresh(lua, r)?;
     let m = media(lua)?;
     let p = m.misc.speech.voices.get(&r).map(|v| &v.player);
@@ -297,11 +309,7 @@ pub fn forget_copies(m: &mut Media, created: &[Ref]) {
 
 /// An AudioTextToSpeech's next `n` frames in the graph.
 pub fn render(lua: &Lua, r: Ref, n: usize) -> mlua::Result<Option<dsp::Buf>> {
-    if !media(lua)?.misc.speech.voices.contains_key(&r) {
-        if let Some(pos) = playback::joined_at(lua, r)? {
-            apply_playback(lua, r, true, pos)?;
-        }
-    }
+    join(lua, r)?;
     let w = world(lua)?;
     let m = media(lua)?;
     Ok(m.misc.speech.voices.get(&r).and_then(|v| render_player(w.d(), r, &v.player, n)))

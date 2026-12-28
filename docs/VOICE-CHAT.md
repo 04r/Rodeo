@@ -35,6 +35,11 @@ asks Roblox about the account and says nothing about rustudio's voice chat.
 What you say goes to the computer that runs the session, encrypted, and from
 there to the players who may hear you. It isn't recorded.
 
+A place that wires your microphone to an AudioSpeechToText also asks another
+question: whether its sound may go to Roblox to be turned into text. The
+two questions never show at the same time. If you say no to either one, nothing
+is sent to Roblox, and the microphone isn't opened for speech-to-text.
+
 Use headphones: rustudio doesn't remove the echo of your speakers.
 
 ## What a place can do
