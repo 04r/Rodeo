@@ -1510,8 +1510,10 @@ pub const AUDIO_DEVICE_RETRY_MAX_SECS: f64 = 8.0; // and at most this long, so h
 // studs from the source: walls of Wood, Fabric, Glass, Concrete and Metal, 1
 // to 16 studs of Concrete, two walls, a closed box, and ways around up to 10
 // studs longer. Rooms are fitted to closed boxes of 20 to 300 studs there, one
-// without a roof and a floor alone. Not measured: longer ways, more than two
-// walls, meshes, Terrain, and rooms of odd shapes or mixed materials.
+// without a roof and a floor alone. Exceptions: a long hall (0.9 s instead of
+// 1.2) and a floor with a roof (0.7 s instead of 1.5, very quiet) ring too
+// short, and a source outside a room is 4 dB too loud inside it. Not measured:
+// longer ways, more than two walls, meshes, Terrain and rooms of odd shapes.
 pub const ACOUSTIC_RAYS_PER_FRAME: usize = 64; // most rays a frame, for all emitters and listeners together (estimated)
 pub const ACOUSTIC_REFRESH_SECS: f64 = 0.05; // how old a pair's path gets before it is traced again (estimated)
 pub const ACOUSTIC_SETTLE_SECS: f32 = 0.08; // how fast the sound follows what was traced (estimated)

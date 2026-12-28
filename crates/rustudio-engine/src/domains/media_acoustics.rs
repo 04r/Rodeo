@@ -7,7 +7,9 @@
 //! SoundService.AcousticSimulationEnabled is on (it is off in a new place).
 //! SimulationFidelity None, the deprecated spelling, is off too.
 //! OcclusionEnabled, DiffractionEnabled and ReverbEnabled are kept but change
-//! nothing, which matches Studio's observed behaviour.
+//! nothing. Set on the emitter and the listener that matches what was measured
+//! in Studio 0.751 (reverb in closed rooms, the other two behind one small
+//! wall); SoundService's were not switched there.
 //! BaseParts take part by AudioCanCollide: walls by their density and
 //! thickness, a room's by their Material, and only with CanCollide on.
 //!
@@ -18,8 +20,8 @@
 //!
 //! Roblox documents the switches, not the model. Walls muffle by their mass
 //! and the way around one costs little and no treble, as measured in Studio
-//! 0.751; mech.rs has the numbers and what wasn't measured. The reverb is an
-//! estimate.
+//! 0.751. The reverb is a fit to rooms measured there. mech.rs has the numbers,
+//! how well they fit and what wasn't measured.
 use glam::Vec3;
 
 use rustudio_core::mech;
