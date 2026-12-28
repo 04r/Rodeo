@@ -16,6 +16,7 @@ impl Game {
         w.side = Side::Client;
         rt.enter(w);
         rt.bind_globals().unwrap();
+        crate::runtime::domains::media::tests_set_stream_writer(&rt.lua, true);
         rt.lua.load(code).set_name("=t").exec().unwrap();
         Game(rt)
     }

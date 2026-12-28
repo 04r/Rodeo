@@ -253,6 +253,7 @@ fn a_surround_device_plays_every_channel() {
         for i = 0, 255 do buffer.writef32(b, i * 4, 0.5) end
         "#,
     );
+    tests_set_stream_writer(&rt.lua, true);
     let mut levels = |channels| {
         crate::audio::TEST_CHANNELS.set(channels);
         run(&rt, "writer:Write({ b })");
@@ -563,6 +564,30 @@ fn a_compressor_moves_as_measured() {
     for (got, want) in [(on[1], 1.7), (on[2], 5.4), (on[4], 7.9), (on[9], 9.7), (off[3], 9.0), (off[7], 6.0), (off[11], 2.5)] {
         assert!((got - want).abs() < 1.0, "{got} dB, Studio {want}: {on:?} {off:?}");
     }
+}
+
+/// AudioStreamWriter's Space and Write are refused until Roblox switches it
+/// on; the rest of it works either way.
+#[test]
+fn a_stream_writer_waits_for_its_flag() {
+    let rt = client(
+        r#"
+        writer = node("AudioStreamWriter", { WindowSize = Enum.AudioWindowSize.Small })
+        fader = node("AudioFader")
+        assert(wire(writer, fader).Connected and writer:GetOutputPins()[1] == "Output")
+        assert(#writer:GetConnectedWires("Output") == 1 and writer.WindowSize == Enum.AudioWindowSize.Small)
+        function refused(...)
+            local ok, why = pcall(...)
+            return not ok and why == "AudioStreamWriter is not enabled"
+        end
+        "#,
+    );
+    let off = "assert(refused(writer.Space, writer) and refused(writer.Write, writer, { buffer.create(400) }) and refused(writer.Write, writer))";
+    run(&rt, off);
+    tests_set_stream_writer(&rt.lua, true);
+    run(&rt, "assert(writer:Space() == 256 and writer:Write({ buffer.create(400) }) == 100 and writer:Space() == 156)");
+    tests_set_stream_writer(&rt.lua, false);
+    run(&rt, off);
 }
 
 /// Limits, defaults and errors as in Studio 0.751.
