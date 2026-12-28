@@ -1687,10 +1687,49 @@ private final class RustudioIosBridge: NSObject {
         }
     }
 
+    /// The microphone is in use: only then the session records (iOS shows
+    /// its orange dot for a session that does).
+    private var isRecording = false
+
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        lock.lock()
+        let isRecording = self.isRecording
+        lock.unlock()
+        if isRecording {
+            try? session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth]
+            )
+        } else {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
         try? session.setActive(true)
+    }
+
+    /// 0 while the system asks, 1 granted, 2 refused.
+    func useMicrophone(_ on: Bool) -> Int32 {
+        let session = AVAudioSession.sharedInstance()
+        if on {
+            switch session.recordPermission {
+            case .granted:
+                break
+            case .denied:
+                return 2
+            default:
+                session.requestRecordPermission { _ in }
+                return 0
+            }
+        }
+        lock.lock()
+        let isChanged = isRecording != on
+        isRecording = on
+        lock.unlock()
+        if isChanged {
+            configureAudioSession()
+        }
+        return 1
     }
 
     private func installObservers() {
@@ -3622,6 +3661,11 @@ public func rustudio_ios_set_orientation(_ mode: UInt8) {
 @_cdecl("rustudio_ios_haptic")
 public func rustudio_ios_haptic(_ kind: UInt8) {
     RustudioIosBridge.shared.haptic(kind: kind)
+}
+
+@_cdecl("rustudio_ios_use_microphone")
+public func rustudio_ios_use_microphone(_ on: Bool) -> Int32 {
+    RustudioIosBridge.shared.useMicrophone(on)
 }
 
 @_cdecl("rustudio_ios_clipboard_set")

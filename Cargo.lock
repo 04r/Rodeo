@@ -4792,6 +4792,7 @@ dependencies = [
  "blake2",
  "blake3",
  "chrono",
+ "cpal",
  "egui",
  "egui-wgpu",
  "egui_dock",

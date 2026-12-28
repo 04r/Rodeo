@@ -4,6 +4,32 @@
 use std::path::Path;
 use crate::time::{Duration, SystemTime};
 
+/// The system's leave to record, for as long as it is held. The phones ask
+/// the person themselves the first time; until they answered this is an
+/// error, so ask again later. (macOS asks when the device opens.)
+pub struct MicrophoneUse(());
+
+pub fn use_microphone() -> Result<MicrophoneUse, String> {
+    #[cfg(target_os = "android")]
+    let answer = crate::android_ffi::microphone_permission();
+    #[cfg(target_os = "ios")]
+    let answer = crate::ios_ffi::use_microphone(true);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let answer = 1;
+    match answer {
+        0 => Err("waiting for the system's permission".into()),
+        1 => Ok(MicrophoneUse(())),
+        _ => Err("the system's settings don't let rustudio use the microphone".into()),
+    }
+}
+
+impl Drop for MicrophoneUse {
+    fn drop(&mut self) {
+        #[cfg(target_os = "ios")]
+        crate::ios_ffi::use_microphone(false);
+    }
+}
+
 /// This process's resident memory in bytes, where the system tells it.
 pub fn resident_bytes() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]

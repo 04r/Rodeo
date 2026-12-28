@@ -7232,6 +7232,7 @@ impl RustudioApp {
             ed.command_palette_ui(&ctx);
             ed.addon_toasts_ui(&ctx);
             ed.user_screenshot_tick(&ctx);
+            ed.game.show_microphone(&ctx);
             rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
             ed.confirm_ui(&ctx);
             ed.autosave_windows(&ctx);
@@ -7711,6 +7712,7 @@ impl RustudioApp {
         ed.command_palette_ui(&ctx);
         ed.addon_toasts_ui(&ctx);
         ed.user_screenshot_tick(&ctx);
+        ed.game.show_microphone(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
         ed.confirm_ui(&ctx);
         ed.autosave_windows(&ctx);
@@ -8365,6 +8367,7 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.device_play_window(ctx);
         ed.user_screenshot_tick(ctx);
+        ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("fullscreen viewport", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
@@ -8432,6 +8435,7 @@ impl RustudioApp {
             ed.plugin_noui_widgets(ctx);
         }
         ed.user_screenshot_tick(ctx);
+        ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);

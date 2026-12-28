@@ -1780,3 +1780,47 @@ pub const VOICE_EXPECTED_LOSS_PERCENT: i32 = 5;
 /// Largest Opus packet (20 ms) a speaker sends; a longer one is refused.
 /// Twice the size of an average packet, and small enough for one datagram.
 pub const VOICE_MAX_PACKET_BYTES: usize = 240;
+/// Packets a second one player may send: 50 are speech, the rest is slack.
+pub const VOICE_PACKETS_PER_SECOND: f64 = 60.0;
+/// Packets a player may send at once after a hitch (half a second of speech).
+pub const VOICE_BURST_PACKETS: f64 = 25.0;
+/// Voice packets sent together: at most this many of `VOICE_MAX_PACKET_BYTES`,
+/// with their speakers, stay below the 1200 bytes of a datagram.
+pub const VOICE_PACKETS_PER_DATAGRAM: usize = 4;
+/// Voice packets kept for a player whose connection isn't being served.
+pub const VOICE_QUEUE_PACKETS: usize = 100;
+/// How far behind the network another player's voice is played, to even out
+/// when its packets arrive.
+pub const VOICE_JITTER_DELAY_S: f64 = 0.06;
+/// How far behind the microphone the local graph reads it.
+pub const MICROPHONE_DELAY_S: f64 = 0.03;
+/// Voice further behind than this, on top of its delay, jumps to the present.
+pub const VOICE_MAX_EXTRA_DELAY_S: f64 = 0.2;
+/// The most a voice is sped up or slowed down to follow another clock (half
+/// a percent, a twelfth of a semitone; sound cards differ by about 0.01 %).
+pub const VOICE_RATE_SHIFT: f64 = 0.005;
+/// Share of each block's distance from the wanted delay that counts at once.
+pub const VOICE_DRIFT_SMOOTHING: f64 = 0.05;
+/// Packets that may overtake a missing one before it counts as lost.
+pub const VOICE_REORDER_PACKETS: usize = 3;
+/// Frames made up when the next packet doesn't come, before falling silent.
+pub const VOICE_CONCEAL_FRAMES: u32 = 3;
+/// A jump in the packet numbers beyond this is a new stream, not a loss.
+pub const VOICE_MAX_GAP_PACKETS: u32 = 50;
+/// Speech quieter than this (RMS, about -60 dB) isn't sent...
+pub const VOICE_GATE_LEVEL: f32 = 0.001;
+/// ...once it has been that quiet for this many 20 ms frames.
+pub const VOICE_GATE_HOLD_FRAMES: u32 = 20;
+/// VoiceChatDistanceAttenuationType.Legacy: linear-squared between these
+/// distances in studs (Roblox's API reference).
+pub const VOICE_LEGACY_BOUNDS: (f32, f32) = (7.0, 80.0);
+
+/// How often the microphone's thread collects what it recorded.
+pub const MICROPHONE_POLL_S: f64 = 0.005;
+/// The microphone closes when the game that uses it hasn't run for this long
+/// (Play is paused or hangs).
+pub const MICROPHONE_LEASE_S: f64 = 1.0;
+/// Wait before opening a microphone that failed or was unplugged again.
+pub const MICROPHONE_RETRY_S: f64 = 1.0;
+/// How often the open microphone is compared with the system's default one.
+pub const MICROPHONE_DEFAULT_CHECK_S: f64 = 2.0;

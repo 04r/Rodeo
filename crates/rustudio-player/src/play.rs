@@ -4487,6 +4487,8 @@ impl Game {
             return;
         }
         rustudio_core::load_trace::mark("session: Stop asked");
+        // (BindToClose may take a while: not with the microphone on)
+        rustudio_engine::microphone::shared().end_session();
         if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
             return self.stop_play_now(host);
         }
@@ -4537,6 +4539,7 @@ impl Game {
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
         rustudio_core::load_trace::mark("session: ending");
+        rustudio_engine::microphone::shared().end_session();
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {

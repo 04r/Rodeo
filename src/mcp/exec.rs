@@ -1178,6 +1178,7 @@ impl Editor {
             m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
         self.start_run(t);
+        rustudio_engine::microphone::shared().block_session();
         Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
     }
 

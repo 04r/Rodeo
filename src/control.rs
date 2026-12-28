@@ -190,6 +190,7 @@ impl crate::app::Editor {
                         Some(_) if self.game.is_playing() || self.game.is_play_starting() => "error already playing".into(),
                         Some(run) => {
                             self.start_run(run);
+                            rustudio_engine::microphone::shared().block_session();
                             "ok".into()
                         }
                         None => "error play wants nothing, run or 0 to 8 clients".to_string(),

@@ -8769,6 +8769,9 @@ impl Game {
         // 7. The focused Client's in-game menu (with the InspectMenu) and
         //    emote wheel; the open wheel picks with 1–8 (taking them from the
         //    hotbar) and its "/e" chat goes to this Client.
+        if menu_here && !on_main_window {
+            self.show_microphone_at(&ctx, rect);
+        }
         if native && menu_here {
             self.game_menu(ui, rect);
             if !menu {

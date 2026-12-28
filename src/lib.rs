@@ -1499,6 +1499,10 @@ pub fn run() -> eframe::Result<()> {
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(user_settings);
+    // (harness runs that keep a layout are not a person's)
+    if !headless && (harness.plain() || harness.person_playtest()) {
+        rustudio_engine::microphone::shared().arm();
+    }
     if layout_store::enabled(&harness) {
         android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
     }

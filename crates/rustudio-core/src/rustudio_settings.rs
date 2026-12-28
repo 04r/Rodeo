@@ -595,6 +595,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "microphone",
+        cat: "Privacy",
+        label: "Microphone",
+        desc: "Whether places you play may use your microphone, for voice chat and voice commands. It is only open during Play while a place has a voice for you that isn't muted, and a button over the game shows it and mutes it. Your voice goes to the other players in your rustudio session, never to Roblox.",
+        env: "RUSTUDIO_MICROPHONE",
+        kind: OptKind::Choice(&[("ask", "Ask the first time"), ("allow", "Allow"), ("deny", "Don't allow")]),
+    },
+    Opt {
         key: "core_scripts",
         cat: "Play",
         label: "Roblox's CoreScripts",
@@ -1755,8 +1763,31 @@ pub fn performance_value(key: &str) -> &'static str {
     items.get(performance_choice(key)).map_or("", |(id, _)| *id)
 }
 
+/// What the person answered about the microphone (microphone.rs in the engine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Ask,
+    Allowed,
+    Denied,
+}
+
+pub fn microphone() -> Permission {
+    match performance_value("microphone") {
+        "allow" => Permission::Allowed,
+        "deny" => Permission::Denied,
+        _ => Permission::Ask,
+    }
+}
+
+/// The answer to the question asked in Play.
+pub fn set_microphone(is_allowed: bool) {
+    set("microphone", Some(Value::from(if is_allowed { "allow" } else { "deny" })));
+    flush();
+}
+
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
+        "microphone" => Shown::Choice(performance_choice("microphone")),
         key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
         "script_cursor" | "vim_cursor" | "vim_insert_cursor" => Shown::Choice(performance_choice(o.key)),
         "camera_sensitivity" => Shown::Float(camera_sensitivity()),
