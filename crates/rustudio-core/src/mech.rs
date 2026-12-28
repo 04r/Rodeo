@@ -646,6 +646,11 @@ pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at
 // ~0.5 ms after the vblank and frames of 5 ms ran every other refresh with
 // winit's 1 (103 fps against 201 offscreen).
 pub const PRESENT_FRAMES_IN_FLIGHT: u8 = 2; // frame callbacks a window may wait on before its next redraw (winit upstream: 1)
+// Child windows (panels, Play clients) while the main window is hidden: how
+// soon after the last frame one's redraw may start the next, and when a redraw
+// that came sooner starts it. In refreshes.
+pub const CHILD_FRAME_EARLIEST: f32 = 0.8;
+pub const CHILD_FRAME_FALLBACK: f32 = 1.25;
 pub const PRESENT_READY_PHASE: f32 = 0.5; // a paced frame aims to be ready this fraction of the refresh after a vblank: half a refresh of slack either way for frame-time jitter (estimated)
 pub const PRESENT_GPU_MARGIN_MS: f32 = 1.0; // GPU work assumed after a frame's present returns (measured: submit to GPU done p90 0.5-1.3 ms in the synthetic scenes)
 pub const PRESENT_CHAIN_SAMPLES: usize = 32; // recent frames whose redraw time estimates the next one

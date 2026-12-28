@@ -6258,7 +6258,7 @@ impl eframe::App for RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.ed.playtest_close(ctx);
         // eframe can run logic without a UI pass when the root is hidden.
-        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+        if ctx.input(|i| i.viewport().visible() == Some(false)) && !Self::edit_plugins_paused_for_play(&self.ed) {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
             Self::schedule_plugin_repaint(&self.ed, ctx);
         }
