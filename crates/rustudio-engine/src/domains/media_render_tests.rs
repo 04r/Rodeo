@@ -110,6 +110,40 @@ fn position_instance_places_emitters_and_listeners() {
     assert!((ahead / near - 1.0).abs() < 0.02, "{ahead} {near}");
 }
 
+/// A sound shorter than DelayTime still gets every echo, and once the delay
+/// line is empty the effect ends.
+#[test]
+fn echoes_of_a_short_sound_play_out() {
+    tests_store_tone("rbxassetid://9900014002", 0.05);
+    let rt = client(
+        r#"
+        out = node("AudioDeviceOutput")
+        echo = node("AudioEcho", { DelayTime = 0.3, Feedback = 0.1 })
+        p = node("AudioPlayer", { Asset = "rbxassetid://9900014002" })
+        wire(p, echo)
+        wire(echo, out)
+        p:Play()
+        "#,
+    );
+    // Until the first block, then 1.5 s from it.
+    let mut heard = Vec::new();
+    for _ in 0..100 {
+        heard.extend(listen(&rt, 1).into_iter().next().unwrap_or_default());
+    }
+    let from = heard.iter().position(|s| s.abs() > 0.01).unwrap();
+    let burst = |secs: f64| rms(&heard[from + (secs * 48000.0) as usize..][..2000]);
+    let dry = burst(0.0);
+    assert!(dry > 0.2);
+    assert!(burst(0.15) < 1e-6, "a gap before the echo");
+    assert!((burst(0.3) / dry - 1.0).abs() < 0.05, "the first echo at full level");
+    assert!((burst(0.6) / dry - 0.1).abs() < 0.02, "the second fed back");
+    // 0.1^6 of it is silence: nothing runs after 2.1 s.
+    listen(&rt, 60);
+    assert!(listen(&rt, 1).is_empty(), "the tail has ended");
+    let m = media(&rt.lua).unwrap();
+    assert!(m.fx_tail.is_empty() && m.fx.is_empty(), "an idle echo keeps no delay line");
+}
+
 /// A synthesizer up high hears more wind than one on the ground, and one
 /// without a position GlobalWind itself.
 #[test]

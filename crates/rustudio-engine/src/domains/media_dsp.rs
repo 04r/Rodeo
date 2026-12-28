@@ -532,13 +532,16 @@ impl Delay {
     }
 }
 
+/// Samples up to here are silence to an effect's tail (-120 dBFS).
+const SILENT: f32 = 1e-6;
+
 /// One effect node's DSP state.
 pub enum Fx {
     Fader,
     Distortion,
     Chorus { d: Delay, phase: f32 },
     Flanger { d: Delay, phase: f32 },
-    Echo { d: Delay, cur: f32 },
+    Echo { d: Delay, cur: f32, left: usize },
     Compressor { env: f32 },
     Limiter { env: f32 },
     Gate { env: f32, open: bool, g: f32 },
@@ -556,7 +559,7 @@ impl Fx {
             "AudioDistortion" => Fx::Distortion,
             "AudioChorus" => Fx::Chorus { d: Delay::new((RATE * 0.1) as usize), phase: 0.0 },
             "AudioFlanger" => Fx::Flanger { d: Delay::new((RATE * 0.03) as usize), phase: 0.0 },
-            "AudioEcho" => Fx::Echo { d: Delay::new((RATE * 5.0) as usize + 4), cur: -1.0 },
+            "AudioEcho" => Fx::Echo { d: Delay::new((RATE * 5.0) as usize + 4), cur: -1.0, left: 0 },
             "AudioCompressor" => Fx::Compressor { env: 0.0 },
             "AudioLimiter" => Fx::Limiter { env: 0.0 },
             "AudioGate" => Fx::Gate { env: 0.0, open: false, g: 0.0 },
@@ -567,6 +570,17 @@ impl Fx {
             "AudioTremolo" => Fx::Tremolo { phase: 0.0 },
             _ => return None,
         })
+    }
+
+    /// Whether the effect still has something to play when its input stops:
+    /// an echo's delay line holds a sample above silence, a reverb its
+    /// pre-delay or tail.
+    pub fn is_ringing(&self) -> bool {
+        match self {
+            Fx::Echo { left, .. } => *left > 0,
+            Fx::Reverb(r) => r.is_ringing(),
+            _ => false,
+        }
     }
 
     /// Processes `x` in place. `side` is the Sidechain pin's input (compressor).
@@ -614,7 +628,7 @@ impl Fx {
                     d.advance();
                 }
             }
-            Fx::Echo { d, cur } => {
+            Fx::Echo { d, cur, left } => {
                 d.chans(ch);
                 let target = p.f("DelayTime").clamp(0.001, 5.0) * RATE;
                 let ramp = p.f("RampTime").max(0.0) * RATE;
@@ -631,10 +645,17 @@ impl Fx {
                     } else {
                         *cur = target;
                     }
+                    *left = left.saturating_sub(1);
                     for c in 0..ch {
                         let y = d.read(c, *cur);
                         let s = x[c][i];
-                        d.write(c, s + y * fb);
+                        let kept = s + y * fb;
+                        if kept.abs() > SILENT {
+                            // (heard again a delay from now, the longer one
+                            // while it glides)
+                            *left = cur.max(target) as usize + 2;
+                        }
+                        d.write(c, kept);
                         x[c][i] = s * dry + y * wet;
                     }
                     d.advance();
@@ -807,12 +828,18 @@ pub struct Reverb {
     ap: Vec<(Vec<f32>, usize)>,
     tone: Chain,
     tone_key: [f32; 3],
+    /// Frames it keeps running without input: the pre-delay and the longest
+    /// line after the last sound that went in or came out.
+    left: usize,
 }
 
 const FDN: [f32; 8] = [0.0297, 0.0371, 0.0411, 0.0437, 0.0533, 0.0617, 0.0719, 0.0797];
 
 impl Reverb {
-    fn new() -> Self {
+    pub fn is_ringing(&self) -> bool {
+        self.left > 0
+    }
+    pub fn new() -> Self {
         Reverb {
             lines: FDN.iter().map(|t| vec![0.0; (t * RATE) as usize + 1]).collect(),
             pos: vec![0; FDN.len()],
@@ -824,11 +851,13 @@ impl Reverb {
                 .collect(),
             tone: Chain::default(),
             tone_key: [-1.0; 3],
+            left: 0,
         }
     }
-    fn process(&mut self, p: &dyn Params, x: &mut Buf) {
+    pub fn process(&mut self, p: &dyn Params, x: &mut Buf) {
         let n = x.first().map_or(0, |c| c.len());
         let ch = x.len();
+        let is_fed = x.iter().flatten().any(|s| s.abs() > SILENT);
         self.pre.chans(1);
         let rt60 = p.f("DecayTime").max(0.1);
         let ratio = p.f("DecayRatio").clamp(0.1, 1.0);
@@ -891,6 +920,11 @@ impl Reverb {
             out[1][i] = r;
         }
         self.tone.run(&mut out);
+        self.left = if is_fed || out.iter().flatten().any(|s| s.abs() > SILENT) {
+            self.pre.len() + FDN.iter().fold(0.0, |a: f32, t| a.max(t * RATE)) as usize
+        } else {
+            self.left.saturating_sub(n)
+        };
         let out = convert(&out, ch);
         for c in 0..ch {
             for i in 0..n {

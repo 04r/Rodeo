@@ -451,7 +451,7 @@ pub struct Media {
     index: Option<rustudio_core::doc::ClassIndex>,
     players: HashMap<Ref, PlayerState>,
     fx: HashMap<Ref, dsp::Fx>,
-    /// Stateful tail effects (AudioReverb / AudioEcho) still ringing out after input stops (node -> channels).
+    /// Effects (AudioReverb / AudioEcho) that still hold sound to play after their input stops (node -> channels).
     fx_tail: HashMap<Ref, usize>,
     wind: HashMap<Ref, dsp::Wind>,
     analyzers: HashMap<Ref, AnalyzerState>,
@@ -4023,57 +4023,36 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
         }
         c => {
             let side = if c == "AudioCompressor" { in_mix(ctx, node, "Sidechain")? } else { None };
-            let has_tail = matches!(c, "AudioReverb" | "AudioEcho");
-            match in_mix(ctx, node, "Input")? {
+            let input = in_mix(ctx, node, "Input")?;
+            let w = world(lua)?;
+            let mut m = media(lua)?;
+            let m = &mut *m;
+            // Without input an effect that still holds sound (echoes to come,
+            // a ringing reverb) plays it out as wide as it was fed.
+            let fed = input.is_some();
+            let block = input.or_else(|| Some(dsp::silence(*m.fx_tail.get(&node)?, n)));
+            match block {
                 Some(mut b) => {
-                    let w = world(lua)?;
-                    let mut m = media(lua)?;
                     if !m.fx.contains_key(&node) {
                         if let Some(fx) = dsp::Fx::new(c) {
                             m.fx.insert(node, fx);
                         }
                     }
+                    let p = NodeParams { d: w.d(), r: node, class: c };
                     let ch = b.len();
+                    let mut rings = false;
                     if let Some(fx) = m.fx.get_mut(&node) {
-                        let p = NodeParams { d: w.d(), r: node, class: c };
                         fx.process(&p, &mut b, side.as_ref());
+                        rings = fx.is_ringing() && !dsp::Params::b(&p, "Bypass");
                     }
-                    if has_tail {
-                        let active = b
-                            .iter()
-                            .flat_map(|ch| ch.iter())
-                            .any(|s| s.abs() > 1e-6);
-                        if active {
-                            m.fx_tail.insert(node, ch);
-                        } else {
-                            m.fx_tail.remove(&node);
-                        }
+                    if rings {
+                        m.fx_tail.insert(node, ch);
+                    } else if m.fx_tail.remove(&node).is_some() && !fed {
+                        // (played out: its delay line goes, so what it held
+                        // can't come back when it is fed again)
+                        m.fx.remove(&node);
                     }
                     Some(b)
-                }
-                None if has_tail => {
-                    let tail_ch = media(lua)?.fx_tail.get(&node).copied();
-                    if let Some(ch) = tail_ch {
-                        let w = world(lua)?;
-                        let mut m = media(lua)?;
-                        let mut b = dsp::silence(ch, n);
-                        if let Some(fx) = m.fx.get_mut(&node) {
-                            let p = NodeParams { d: w.d(), r: node, class: c };
-                            fx.process(&p, &mut b, side.as_ref());
-                        }
-                        let active = b
-                            .iter()
-                            .flat_map(|ch| ch.iter())
-                            .any(|s| s.abs() > 1e-6);
-                        if active {
-                            Some(b)
-                        } else {
-                            m.fx_tail.remove(&node);
-                            None
-                        }
-                    } else {
-                        None
-                    }
                 }
                 None => None,
             }

@@ -76,6 +76,7 @@ are estimates. Windows and browser decoding and browser audio output remain open
 | SoundService.DefaultListenerLocation | **done**: Roblox's CoreScripts make the listener where they are installed; without them the client makes the same AudioListener, Wire and AudioDeviceOutput itself |
 | AudioPlayer Play, Stop, TimePosition and Asset from server scripts | **done**: they reach every client and guest, late joiners included; each side renders its own copy, so sides run a little apart |
 | PositionType and PositionInstance of AudioEmitter, AudioListener and AudioWindSynthesizer | **done** for volume, direction and angle. GetAudibilityFor keeps reading the parents, as measured in Studio |
+| AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 
