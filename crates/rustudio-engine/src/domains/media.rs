@@ -8,6 +8,10 @@
 //! what reaches them (RmsLevel, PeakLevel, GetSpectrum) and
 //! AudioDeviceOutput plays it (audio::graph_output; silent under
 //! RUSTUDIO_NO_AUDIO). The graph renders once per frame at 48 kHz.
+//! Around it: SoundService.DefaultListenerLocation (media_default.rs), a
+//! server's AudioPlayers on its clients (media_playback.rs) and walls and
+//! rooms between emitters and listeners (media_acoustics.rs). In Edit mode
+//! only what plugins made or play sounds.
 //!
 //! Studio's rules, measured in an offline Studio (checks/parity/media.md):
 //! - A wire's validity is decided when its SourceInstance / TargetInstance /
@@ -43,6 +47,8 @@ use rustudio_core::doc::Document;
 use rustudio_core::math::Xform;
 use crate::runtime::*;
 
+#[path = "media_acoustics.rs"]
+mod acoustics;
 #[path = "media_default.rs"]
 pub mod default_listener;
 #[path = "media_dsp.rs"]
@@ -342,14 +348,15 @@ enum SinkKind {
 }
 
 /// The frame's walks over `Media::nodes`, made once per change of it: each
-/// node's place in it, and in its order the AudioPlayers, AudioEmitters and
-/// sinks (AudioDeviceOutput, AudioAnalyzer, AudioStreamReader).
+/// node's place in it, and in its order the AudioPlayers, AudioEmitters,
+/// AudioListeners and sinks (AudioDeviceOutput, AudioAnalyzer, AudioStreamReader).
 #[derive(Default)]
 struct NodeLists {
     at: rustc_hash::FxHashMap<Ref, usize>,
     players: Vec<Ref>,
     video_frames: Vec<Ref>,
     emitters: Vec<Ref>,
+    listeners: Vec<Ref>,
     sinks: Vec<(Ref, SinkKind)>,
 }
 
@@ -362,6 +369,7 @@ impl NodeLists {
                 "AudioPlayer" => l.players.push(*r),
                 "VideoFrame" => l.video_frames.push(*r),
                 "AudioEmitter" => l.emitters.push(*r),
+                "AudioListener" => l.listeners.push(*r),
                 "AudioDeviceOutput" => l.sinks.push((*r, SinkKind::DeviceOutput)),
                 "AudioAnalyzer" => l.sinks.push((*r, SinkKind::Analyzer)),
                 "AudioStreamReader" => l.sinks.push((*r, SinkKind::StreamReader)),
@@ -464,6 +472,7 @@ pub struct Media {
     readers: HashMap<Ref, Ring>,
     /// (emitter, listener) → the L/R gains the last block ended on.
     pans: HashMap<(Ref, Ref), (f32, f32)>,
+    acoustics: acoustics::Acoustics,
     access: HashMap<Ref, Vec<i64>>,
     carry: f64,
     actions: Vec<Action>,
@@ -514,6 +523,7 @@ impl Default for Media {
             writers: HashMap::new(),
             readers: HashMap::new(),
             pans: HashMap::new(),
+            acoustics: Default::default(),
             access: HashMap::new(),
             carry: 0.0,
             actions: Vec::new(),
@@ -3569,6 +3579,10 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     if n > 0 {
+        if lists.has_output() {
+            let _scope = rustudio_core::bench::scope("media_acoustics");
+            acoustics::step(lua, &lists, dt)?;
+        }
         let _scope = rustudio_core::bench::scope("media_render");
         render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio)?;
     }
@@ -4233,12 +4247,17 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
     let lua = ctx.lua;
     let Some(fl) = frame_cached(ctx, li)? else { return Ok(None) };
     let mut out: Option<Buf> = None;
+    // What the simulated emitters send to the reverb of the surroundings.
+    let mut sent: Option<Vec<f32>> = None;
     let emitters = ctx.emitters;
     for &em in emitters {
+        let path = media(lua)?.acoustics.path(em, li);
+        let mut open = 0.0;
         let target = match frame_cached(ctx, em)? {
             Some(fe) => {
-                let a = gain_between(world(lua)?.d(), (em, &fe), (li, &fl));
-                let local = fl.inverse().apply(fe.pos);
+                open = gain_between(world(lua)?.d(), (em, &fe), (li, &fl));
+                let (a, from) = path.map_or((open, fe.pos), |p| (open * p.gain, p.from));
+                let local = fl.inverse().apply(from);
                 let (pl, pr) = dsp::pan(local.x, local.length());
                 (a * pl, a * pr)
             }
@@ -4256,7 +4275,18 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
         // A source that just started begins at its gain; one already heard glides.
         let from = from.unwrap_or(target);
         media(lua)?.pans.insert((em, li), target);
-        let mono = dsp::convert(&x, 1);
+        let mut mono = dsp::convert(&x, 1);
+        if let Some(p) = path {
+            media(lua)?.acoustics.muffle(em, li, &mut mono[0]);
+            if p.send > 0.0 {
+                let to = sent.get_or_insert_with(|| vec![0.0; ctx.n]);
+                // (a room carries sound farther than the open air)
+                let g = open.sqrt() * p.send;
+                for (o, s) in to.iter_mut().zip(&mono[0]) {
+                    *o += s * g;
+                }
+            }
+        }
         let o = out.get_or_insert_with(|| dsp::silence(2, ctx.n));
         let n = mono[0].len().max(1) as f32;
         for (i, s) in mono[0].iter().enumerate() {
@@ -4265,6 +4295,7 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
             o[1][i] += s * (from.1 + (target.1 - from.1) * k);
         }
     }
+    media(lua)?.acoustics.echo(li, sent, &mut out, ctx.n);
     Ok(out)
 }
 

@@ -349,3 +349,118 @@ fn a_clone_of_a_playing_player_is_silent() {
     run(&rt, "for _, c in { copies[1], copies[2].AudioPlayer } do assert(not c.IsPlaying) wire(c, out) end");
     assert_eq!(listen(&rt, 3).first().map_or(0.0, |c| rms(c)), 0.0);
 }
+
+/// A listener and an emitter 20 studs ahead of it, simulated, and `code`.
+fn simulated(code: &str) -> Runtime {
+    tests_store_tone("rbxassetid://9900014005", 5.0);
+    client(&format!(
+        r#"
+        local floor = workspace:FindFirstChild("Baseplate")
+        if floor then floor:Destroy() end
+        ss = game:GetService("SoundService")
+        ss.AcousticSimulationEnabled = true
+        ss.OcclusionEnabled, ss.DiffractionEnabled, ss.ReverbEnabled = true, true, false
+        ear = node("AudioListener", {{}}, at(0, 50, 0))
+        out = node("AudioDeviceOutput")
+        wire(ear, out)
+        em = node("AudioEmitter", {{}}, at(0, 50, -20))
+        p = node("AudioPlayer", {{ Asset = "rbxassetid://9900014005", Looping = true }})
+        wire(p, em)
+        function wall(size, material)
+            local w = node("Part", {{ Anchored = true, Size = size, Position = Vector3.new(0, 50, -10) }})
+            w.Material = material or Enum.Material.Plastic
+            return w
+        end
+        {code}
+        p:Play()
+        "#
+    ))
+}
+
+/// The two speakers' levels once the paths have settled.
+fn settled(rt: &Runtime) -> [f32; 2] {
+    listen(rt, 60);
+    let heard = listen(rt, 3);
+    [rms(&heard[0]), rms(&heard[1])]
+}
+
+#[test]
+fn walls_muffle_a_simulated_emitter() {
+    let open = settled(&simulated(""))[0];
+    let level = |code: &str| settled(&simulated(code))[0] / open;
+    let big = "Vector3.new(400, 400, 1)";
+    let marble = level(&format!("wall({big}, Enum.Material.Marble)"));
+    let fabric = level(&format!("wall({big}, Enum.Material.Fabric)"));
+    assert!((0.05..0.45).contains(&marble) && fabric < marble * 0.8, "marble {marble}, fabric {fabric}");
+    // Every switch that turns it off, and a wall sound doesn't meet.
+    for off in [
+        "w.AudioCanCollide = false",
+        "ss.AcousticSimulationEnabled = false",
+        "em.AcousticSimulationEnabled = false",
+        "ear.SimulationFidelity = Enum.AudioSimulationFidelity.None",
+        "ear.OcclusionEnabled = Enum.SimulationMode.Disabled",
+        "ss.OcclusionEnabled = false",
+    ] {
+        let heard = level(&format!("w = wall({big}) {off}"));
+        assert!((heard - 1.0).abs() < 1e-3, "{off}: {heard}");
+    }
+    let forced = level(&format!("wall({big}) ss.OcclusionEnabled = false for _, n in {{ ear, em }} do n.OcclusionEnabled = Enum.SimulationMode.Enabled end"));
+    assert!(forced < 0.45, "on for these two: {forced}");
+    // CanQuery and CanCollide are other matters.
+    let ghost = level(&format!("w = wall({big}) w.CanCollide = false w.CanQuery = false w.CanTouch = false"));
+    assert!(ghost < 0.45, "{ghost}");
+}
+
+#[test]
+fn sound_comes_around_an_edge() {
+    // A wall from far left to 2 studs right of the straight line.
+    let half = "local w = wall(Vector3.new(400, 400, 1)) w.Position = Vector3.new(-198, 50, -10)";
+    let bent = settled(&simulated(half));
+    let blocked = settled(&simulated(&format!("{half} ss.DiffractionEnabled = false")));
+    assert!(bent[0] + bent[1] > 1.3 * (blocked[0] + blocked[1]), "{bent:?} {blocked:?}");
+    assert!(bent[1] > bent[0] * 1.05, "from the open side: {bent:?}");
+    assert!((blocked[1] / blocked[0] - 1.0).abs() < 0.02, "straight through: {blocked:?}");
+}
+
+/// A closed hard room rings after the sound, a soft one less, the open air
+/// not at all.
+#[test]
+fn a_room_echoes() {
+    let after = |code: &str| {
+        let rt = simulated(&format!("ss.ReverbEnabled = true {code}"));
+        listen(&rt, 60);
+        run(&rt, "p:Stop()");
+        listen(&rt, 6);
+        listen(&rt, 3).first().map_or(0.0, |c| rms(c))
+    };
+    let room = |material: &str| {
+        format!(
+            r#"for _, side in {{ Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }} do
+                for _, sign in {{ -1, 1 }} do
+                    node("Part", {{ Anchored = true, Material = Enum.Material.{material},
+                        Size = Vector3.one * 62 - side * 60, Position = Vector3.new(0, 50, -10) + side * sign * 30 }})
+                end
+            end"#
+        )
+    };
+    let (hard, soft, open) = (after(&room("Concrete")), after(&room("Snow")), after(""));
+    assert!(hard > 1e-3 && soft < hard * 0.3 && open == 0.0, "concrete {hard}, snow {soft}, air {open}");
+}
+
+/// However many emitters are simulated, a frame casts only its share of
+/// rays, and none when the simulation is off.
+#[test]
+fn simulated_emitters_share_the_frames_rays() {
+    let rt = simulated("wall(Vector3.new(40, 40, 1)) for i = 1, 60 do em:Clone().Parent = at(i, 50, -20) end");
+    for _ in 0..80 {
+        rt.step(DT);
+        let cast = ext::SOUND_RAYS.replace(0);
+        assert!((1..=rustudio_core::mech::ACOUSTIC_RAYS_PER_FRAME).contains(&cast), "{cast}");
+    }
+    assert!(media(&rt.lua).unwrap().acoustics.is_all_traced(), "each got its turn");
+    run(&rt, "ss.AcousticSimulationEnabled = false");
+    rt.step(DT);
+    ext::SOUND_RAYS.set(0);
+    rt.step(DT);
+    assert_eq!(ext::SOUND_RAYS.get(), 0);
+}

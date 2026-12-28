@@ -1504,6 +1504,23 @@ pub const AUDIO_SYNC_DECODE_BYTES: usize = 64 << 10; // compressed audio decoded
 pub const AUDIO_DEVICE_CHECK_SECS: f64 = 0.5; // how often the output device thread looks for a dead stream or a new default device (estimated: a gap this short is heard as a hiccup)
 pub const AUDIO_DEVICE_RETRY_SECS: f64 = 1.0; // wait after a failed open of the output device, doubled each time (estimated)
 pub const AUDIO_DEVICE_RETRY_MAX_SECS: f64 = 8.0; // and at most this long, so headphones plugged in later are found (estimated)
+// Acoustic simulation of AudioEmitters and AudioListeners (domains/
+// media_acoustics.rs). Roblox publishes the switches, not the model: every
+// number here is an estimate.
+pub const ACOUSTIC_RAYS_PER_FRAME: usize = 64; // most rays a frame, for all emitters and listeners together
+pub const ACOUSTIC_REFRESH_SECS: f64 = 0.05; // how old a pair's path gets before it is traced again
+pub const ACOUSTIC_SETTLE_SECS: f32 = 0.08; // how fast the sound follows what was traced
+pub const ACOUSTIC_WALLS: usize = 4; // walls a straight path goes through at most; behind more it is silent
+pub const ACOUSTIC_WALL_GAIN: [f32; 2] = [0.4, 0.08]; // what passes a wall whose material absorbs nothing, and everything
+pub const ACOUSTIC_WALL_HZ: f32 = 900.0; // and up to which pitch
+pub const ACOUSTIC_SOURCE_RADIUS: f32 = 1.5; // half the size of a source, studs: an edge covers it bit by bit
+pub const ACOUSTIC_DETOUR_RADII: [f32; 4] = [3.0, 8.0, 18.0, 40.0]; // how far around an obstacle a way past it is looked for, studs
+pub const ACOUSTIC_DETOUR_LOSS: f32 = 0.12; // a way past an edge that is `d` studs longer keeps 1 / (1 + this * d) of the sound
+pub const ACOUSTIC_DETOUR_HZ: f32 = 9000.0; // and the pitches up to this / (1 + d)
+pub const ACOUSTIC_ROOM_RAYS: usize = 32; // directions a listener's room is measured in
+pub const ACOUSTIC_ROOM_REACH: f32 = 250.0; // a wall farther than this is open air, studs
+pub const ACOUSTIC_ROOM_WET_DB: f32 = -9.0; // reverb of a closed room of hard walls against the sound itself
+pub const ACOUSTIC_ROOM_DECAY: [f32; 2] = [0.15, 6.0]; // shortest and longest reverb, seconds
 pub const WIND_WHISTLE_HZ: [f32; 2] = [420.0, 900.0]; // AudioWindSynthesizer Whistle: the tone's pitch in still air and what 40 studs/s of wind adds (estimated)
 pub const WIND_WHISTLE_Q: f32 = 28.0; // how narrow that tone is (estimated)
 pub const WIND_WHISTLE_GAIN: f32 = 24.0; // brings the narrow band back to the other profiles' loudness (estimated)
