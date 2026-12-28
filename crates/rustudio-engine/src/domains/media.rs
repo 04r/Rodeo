@@ -63,6 +63,7 @@ pub mod video;
 pub mod voice;
 
 use dsp::Buf;
+pub use misc::speech::request_of as speech_request;
 
 // ------------------------------------------------------------------ tables
 
@@ -204,6 +205,8 @@ const DEFAULTS: &[(&str, &str, f32)] = &[
     ("AudioFader", "Volume", 1.0),
     ("AudioWindSynthesizer", "Volume", 1.0),
     ("AudioPlayer", "Volume", 1.0), ("AudioPlayer", "PlaybackSpeed", 1.0),
+    ("AudioTextToSpeech", "Volume", 1.0), ("AudioTextToSpeech", "PlaybackSpeed", 1.0),
+    ("AudioTextToSpeech", "Speed", 1.0),
     ("AudioDeviceInput", "Volume", 1.0),
 ];
 
@@ -347,11 +350,13 @@ enum SinkKind {
     DeviceOutput,
     Analyzer,
     StreamReader,
+    SpeechToText,
 }
 
 /// The frame's walks over `Media::nodes`, made once per change of it: each
 /// node's place in it, and in its order the AudioPlayers, AudioEmitters,
-/// AudioListeners and sinks (AudioDeviceOutput, AudioAnalyzer, AudioStreamReader).
+/// AudioListeners and sinks (AudioDeviceOutput, AudioAnalyzer,
+/// AudioStreamReader, AudioSpeechToText).
 #[derive(Default)]
 struct NodeLists {
     at: rustc_hash::FxHashMap<Ref, usize>,
@@ -375,6 +380,7 @@ impl NodeLists {
                 "AudioDeviceOutput" => l.sinks.push((*r, SinkKind::DeviceOutput)),
                 "AudioAnalyzer" => l.sinks.push((*r, SinkKind::Analyzer)),
                 "AudioStreamReader" => l.sinks.push((*r, SinkKind::StreamReader)),
+                "AudioSpeechToText" => l.sinks.push((*r, SinkKind::SpeechToText)),
                 _ => {}
             }
         }
@@ -1447,7 +1453,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             c.overrides.insert(name, y);
         }
     }
-    Ok(())
+    misc::speech::install(lua)
 }
 
 const ASYNC: &[&str] = &[
@@ -2745,7 +2751,11 @@ fn cancel(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
 /// loaded yet (AutoLoad off) loads for it.
 fn waveform_waits(lua: &Lua, v: Value) -> mlua::Result<bool> {
     let Some(r) = opt_inst(&v) else { return Ok(false) };
-    if class_of(world(lua)?.d(), r) != "AudioPlayer" {
+    let class = class_of(world(lua)?.d(), r);
+    if class == "AudioTextToSpeech" {
+        return misc::speech::waveform_waits(lua, r);
+    }
+    if class != "AudioPlayer" {
         return Ok(false);
     }
     ensure_player(lua, r)?;
@@ -3556,6 +3566,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // Players advance by exactly what was rendered, so TimePosition, Ended
     // and the audio agree.
     advance_players(lua, n as f64 / dsp::RATE as f64)?;
+    misc::speech::advance(lua, n as f64 / dsp::RATE as f64)?;
     Ok(())
 }
 
@@ -3916,8 +3927,17 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
     let wide = crate::audio::graph_channels();
     let mut speakers: Option<Buf> = None;
     for (r, kind) in sinks {
+        if kind == SinkKind::SpeechToText {
+            let wired = ctx.inputs.contains_key(&(r, "Input".to_string()));
+            if misc::speech::listens(lua, r, wired)? {
+                let heard = in_mix(&mut ctx, r, "Input")?;
+                misc::speech::hear(lua, r, heard, n)?;
+            }
+            continue;
+        }
         let input = in_mix(&mut ctx, r, "Input")?;
         match kind {
+            SinkKind::SpeechToText => {}
             SinkKind::StreamReader => {
                 let Some(b) = input else { continue };
                 let (chans, cap) = {
@@ -4138,8 +4158,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
             }
         }
         "AudioDeviceInput" => voice::output(lua, node, n)?,
-        // No backend here (as Studio offline): nothing comes out.
-        "AudioTextToSpeech" => None,
+        "AudioTextToSpeech" => misc::speech::render(lua, node, n)?,
         // What Write() buffered, this block's share (see "stream pair").
         "AudioStreamWriter" => ctx.streams.get(&node).cloned(),
         // A VideoPlayer's soundtrack (Opus, media_video.rs) at its TimePosition.

@@ -77,6 +77,7 @@ pub fn arrived(lua: &Lua, r: Ref, name: &'static str, pos: f64) -> mlua::Result<
                 set_playing(lua, r, play)?;
             }
         }
+        "AudioTextToSpeech" => misc::speech::apply_playback(lua, r, play, pos)?,
         _ => return Ok(()),
     }
     let mut w = world(lua)?;
@@ -98,6 +99,12 @@ pub fn prop_arrived(lua: &Lua, r: Ref, name: &str, v: &Variant) -> mlua::Result<
     let class = class_of(world(lua)?.d(), r);
     if is_local_prop(&class, name) {
         return Ok(true);
+    }
+    if class == "AudioTextToSpeech" {
+        if let ("TimePosition", Variant::Float64(t)) = (name, v) {
+            misc::speech::seek(lua, r, *t)?;
+        }
+        return Ok(false);
     }
     if class != "AudioPlayer" {
         return Ok(false);
@@ -126,6 +133,7 @@ pub fn copies_arrived(lua: &Lua, created: &[Ref]) {
                 m.players.remove(r);
             }
         }
+        misc::speech::forget_copies(&mut m, created);
     }
 }
 

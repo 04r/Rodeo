@@ -1,9 +1,10 @@
 //! Media members without a real backend offline, done the way Studio does
 //! them then (measured in an offline Studio, 2026-11-07), plus video timing.
 //!
-//! - AudioTextToSpeech: LoadAsync prints "Failed to load text to speech" and
-//!   returns AssetFetchStatus.Failure; Play / Pause only flip IsPlaying.
-//! - AudioSpeechToText: never hears a voice (VoiceDetected false, Text "").
+//! - AudioTextToSpeech and AudioSpeechToText: media_speech.rs. Without the
+//!   service LoadAsync prints "Failed to load text to speech" and returns
+//!   AssetFetchStatus.Failure, Play / Pause only flip IsPlaying, and no
+//!   voice is heard (VoiceDetected false, Text "").
 //! - AudioRecorder: Studio's RecordAsync / CanRecordAsync /
 //!   GetUnrecordableInstancesAsync raise "AudioRecorder is not enabled yet".
 //! - Voice: VoiceChatInternal answers as a client with no voice session
@@ -27,6 +28,9 @@ use rustudio_core::log::Level;
 use crate::runtime::*;
 
 use std::sync::Arc;
+
+#[path = "media_speech.rs"]
+pub mod speech;
 
 use super::video::{self as vid, Decoder, Stream, Track};
 use super::{one, pb, pd, pstr};
@@ -123,6 +127,7 @@ pub struct MiscState {
     videos: HashMap<Ref, VideoState>,
     samplers: HashMap<Ref, Sampler>,
     sample_seq: u64,
+    speech: speech::State,
 }
 
 fn misc(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, super::Media>> {
@@ -154,14 +159,8 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             sound(lua, this, command).and_then(|_| none())
         }
         // ------------------------------------------------ text to speech
-        ("AudioTextToSpeech", "LoadAsync") => (|| {
-            world(lua)?.output.push((Level::Error, "Failed to load text to speech".into()));
-            Ok(one(enum_item(lua, "AssetFetchStatus", "Failure")?))
-        })(),
-        ("AudioTextToSpeech", "Play") => set_bool(lua, this, "IsPlaying", true).and_then(|_| none()),
-        ("AudioTextToSpeech", "Pause") => set_bool(lua, this, "IsPlaying", false).and_then(|_| none()),
-        ("AudioTextToSpeech", "Unload") => none(),
-        ("AudioTextToSpeech", "GetWaveformAsync") => lua.create_table().map(|t| one(Value::Table(t))),
+        // (LoadAsync yields: speech::install)
+        ("AudioTextToSpeech", "Play" | "Pause" | "Unload" | "GetWaveformAsync") => speech::call(lua, name, this, args),
         // ------------------------------------------------------ recorder
         ("AudioRecorder", "Clear" | "Stop") => none(),
         ("AudioRecorder", "GetTemporaryContent") => {
@@ -285,12 +284,9 @@ pub fn video_audio(m: &super::Media, r: Ref) -> Option<(Arc<crate::audio::Pcm>, 
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     Ok(match (class, key) {
-        ("AudioTextToSpeech", "IsLoaded") => Some(Value::Boolean(false)),
-        ("AudioTextToSpeech", "TimeLength") => Some(Value::Number(0.0)),
-        ("AudioTextToSpeech", "IsPlaying") => {
-            Some(Value::Boolean(pb(world(lua)?.d(), r, "IsPlaying", false)))
+        ("AudioTextToSpeech", "IsLoaded" | "IsPlaying" | "TimeLength" | "TimePosition") | ("AudioSpeechToText", "VoiceDetected") => {
+            return speech::prop_get(lua, r, key);
         }
-        ("AudioSpeechToText", "VoiceDetected") => Some(Value::Boolean(false)),
         ("AudioRecorder", "TimeLength") | ("VideoCapture", "TimeLength") => Some(Value::Number(0.0)),
         ("VideoDeviceInput", "IsReady") => Some(Value::Boolean(false)),
         ("VideoSampler", "TimeLength" | "VideoContent") => {
@@ -346,6 +342,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             video_call(lua, r, class, if on { "Play" } else { "Pause" })?;
             Ok(true)
         }
+        ("AudioTextToSpeech", "TimePosition") => {
+            if let Some(n) = crate::ltypes::num(value) {
+                speech::seek(lua, r, n)?;
+            }
+            Ok(false)
+        }
         ("VideoPlayer" | "VideoFrame", "TimePosition") => {
             if let Some(n) = crate::ltypes::num(value) {
                 let id = content_of(lua, r, class)?;
@@ -364,7 +366,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 }
 
 pub fn write_acts(class: &str, key: &str) -> bool {
-    matches!((class, key), ("VideoFrame", "Playing") | ("VideoPlayer" | "VideoFrame", "TimePosition"))
+    matches!((class, key), ("VideoFrame", "Playing") | ("VideoPlayer" | "VideoFrame" | "AudioTextToSpeech", "TimePosition"))
 }
 
 fn content_of(lua: &Lua, r: Ref, class: &str) -> mlua::Result<String> {
@@ -981,6 +983,6 @@ mod tests {
 
 /// Whether anything of these classes still loads or plays (Edit mode steps
 /// the audio only while something does).
-pub fn busy(_: &super::Media) -> bool {
-    false
+pub fn busy(m: &super::Media) -> bool {
+    speech::busy(m)
 }

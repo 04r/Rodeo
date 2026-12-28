@@ -42,6 +42,7 @@ pub mod gui_modal;
 pub mod microphone;
 pub mod mouse_lock;
 pub mod opus;
+pub mod speech;
 pub mod ltypes;
 pub mod replicate;
 mod replicate_streaming;

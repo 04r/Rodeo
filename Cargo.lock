@@ -4789,6 +4789,7 @@ dependencies = [
 name = "rustudio-engine"
 version = "0.11.4"
 dependencies = [
+ "base64 0.23.1",
  "blake2",
  "blake3",
  "chrono",

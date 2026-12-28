@@ -31,6 +31,8 @@ enum CreateOutcome {
 enum UploadPayload {
     Bytes(Vec<u8>),
     ImagePng(rustudio_core::texture::Rgba),
+    /// An AudioTextToSpeech's speech, generated if it isn't yet.
+    Speech(crate::speech::Speech, i64),
 }
 
 struct UploadSpec {
@@ -102,6 +104,7 @@ fn parse_asset_type(val: &Value) -> mlua::Result<&'static str> {
             "Decal" => Ok("Decal"),
             "Animation" => Ok("Animation"),
             "Plugin" => Ok("Plugin"),
+            "Audio" => Ok("Audio"),
             other => Err(rt_err(format!(
                 "AssetService:CreateAssetAsync does not support Enum.AssetType.{other}"
             ))),
@@ -191,6 +194,7 @@ fn encode_png(rgba: rustudio_core::texture::Rgba) -> Result<Vec<u8>, String> {
 fn classify_error(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("signed out")
+        || lower.contains("sign in to")
         || lower.contains("http 401")
         || lower.contains("http 403")
         || lower.contains("permission")
@@ -227,9 +231,40 @@ fn cache_uploaded_bytes(asset_id: u64, bytes: &[u8]) {
     }
 }
 
-fn execute_upload(spec: UploadSpec) -> CreateOutcome {
+/// The file name and type of an audio file.
+fn audio_kind(file: &[u8]) -> (&'static str, &'static str) {
+    match file {
+        [b'O', b'g', b'g', b'S', ..] => ("asset.ogg", "audio/ogg"),
+        [b'R', b'I', b'F', b'F', ..] => ("asset.wav", "audio/wav"),
+        [b'f', b'L', b'a', b'C', ..] => ("asset.flac", "audio/flac"),
+        _ => ("asset.mp3", "audio/mpeg"),
+    }
+}
+
+fn execute_upload(mut spec: UploadSpec) -> CreateOutcome {
     let bytes = match spec.payload {
         UploadPayload::Bytes(b) => b,
+        UploadPayload::Speech(speech, universe) => {
+            let speech = crate::speech::speak(speech, universe);
+            let spoken = loop {
+                match speech.get() {
+                    Some(answer) => break answer,
+                    None => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            };
+            match spoken {
+                Ok(spoken) => {
+                    (spec.filename, spec.mime) = audio_kind(&spoken.file);
+                    spoken.file.clone()
+                }
+                Err(why) => {
+                    return CreateOutcome::Err {
+                        result: classify_error(&why),
+                        message: format!("Failed to load text to speech: {why}"),
+                    };
+                }
+            }
+        }
         UploadPayload::ImagePng(rgba) => match encode_png(rgba) {
             Ok(b) => b,
             Err(message) => {
@@ -380,6 +415,15 @@ fn begin_upload(
                 let bytes = world(lua)?.d().encode(&[r], false).map_err(rt_err)?;
                 ("asset.rbxm", "model/x-rbxm", UploadPayload::Bytes(bytes))
             }
+        }
+        "Audio" => {
+            if class != "AudioTextToSpeech" {
+                return Err(rt_err(format!(
+                    "CreateAssetAsync with Enum.AssetType.Audio requires an AudioTextToSpeech (got {class})"
+                )));
+            }
+            let (speech, universe) = crate::runtime::domains::media::speech_request(lua, r)?;
+            ("asset.ogg", "audio/ogg", UploadPayload::Speech(speech, universe))
         }
         "Model" | "Plugin" | "Animation" => {
             if class == "EditableMesh" || class == "EditableImage" {
@@ -636,6 +680,38 @@ __create_test_done()
             output.iter().any(|(_, s)| s.contains("play-gate-ok")),
             "{output:?}"
         );
+    }
+
+    #[test]
+    fn text_to_speech_uploads_as_audio() {
+        let server = MockServer::start(Arc::new(|r| match r.path.as_str() {
+            "/apis/text-to-speech-service/v1/generate-audio" => crate::speech::tests::spoken(),
+            "/apis/assets/user-auth/v1/assets" => {
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"99000201","revisionId":"1"}}"#)
+            }
+            _ => MockReply::json(404, "{}"),
+        }))
+        .unwrap();
+        let _signed = crate::speech::tests::Signed::at(Some(&server));
+        let _guard = MockCloudGuard::set(Some(&server));
+        let output = run_lua_script(
+            RunMode::Edit,
+            r#"
+local AS = game:GetService('AssetService')
+local tts = Instance.new('AudioTextToSpeech')
+tts.Text = 'Hello'
+local result, id = AS:CreateAssetAsync(tts, Enum.AssetType.Audio, { Name = 'Greeting' })
+print('made', result, id)
+print('other', pcall(function() return AS:CreateAssetAsync(Instance.new('Sound'), Enum.AssetType.Audio) end))
+__create_test_done()
+"#,
+        );
+        assert!(output.iter().any(|(_, s)| s.contains("made Enum.CreateAssetResult.Success 99000201")), "{output:?}");
+        assert!(output.iter().any(|(_, s)| s.contains("other false") && s.contains("requires an AudioTextToSpeech")), "{output:?}");
+        let sent = server.requests();
+        assert_eq!(sent.len(), 2);
+        let upload = String::from_utf8_lossy(&sent[1].body);
+        assert!(upload.contains(r#""assetType":"Audio""#) && upload.contains("audio/wav") && upload.contains("Greeting"));
     }
 
     #[test]
