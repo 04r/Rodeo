@@ -350,6 +350,10 @@ pub struct PlayPeer {
     /// The chat lines the server delivers to this player, in order, each with
     /// its sender's UserId and the server's channel.
     pub chat: Vec<(i64, domains::players_chat::Outgoing)>,
+    /// What this player hears the others (server Players) say.
+    pub voice: Vec<(Ref, crate::voice_stream::Packet)>,
+    /// How much this player may say.
+    pub voice_allowance: crate::voice_stream::Allowance,
     /// Preserve the distinction between explicit property writes and
     /// batched solver motion across the filtered document journal.
     pub authored_poses: HashSet<Ref>,

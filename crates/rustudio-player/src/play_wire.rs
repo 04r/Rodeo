@@ -7,6 +7,7 @@ use rustudio_core::doc::{Mark, Marks, Reader};
 use rustudio_core::{terrain::Voxels, terrain_store};
 use rustudio_engine::runtime::domains::media::playback;
 use rustudio_engine::runtime::{domains::players_chat::Outgoing as ChatLine, RemoteMsg, Xfer};
+use rustudio_engine::voice_stream::Packet as VoicePacket;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -230,6 +231,11 @@ pub(in crate::play) enum GuestAction {
     Chat(String),
     /// A line or command for the server's chat (TextChannel:SendAsync).
     TextChat(ChatLine),
+    /// 20 ms of the player's speech, sent unreliably. It doesn't say whose:
+    /// it is the player's whose connection this is.
+    Voice(VoicePacket),
+    /// The player's microphone went on or off.
+    VoiceActive(bool),
     Idled(f64),
     ResetCharacter,
     GuiButton {
@@ -305,6 +311,9 @@ pub(super) struct Update {
     /// Chat lines delivered to this guest's player, with their senders' UserIds.
     #[serde(default)]
     pub chat: Vec<(i64, ChatLine)>,
+    /// What other players (by Player) say to this guest's.
+    #[serde(default)]
+    pub voice: Vec<(Ref, VoicePacket)>,
 }
 
 impl Update {
@@ -332,6 +341,7 @@ impl Update {
             char_impulses: Vec::new(),
             kicked: None,
             chat: Vec::new(),
+            voice: Vec::new(),
         }
     }
 
@@ -352,6 +362,7 @@ impl Update {
             && self.char_impulses.is_empty()
             && self.kicked.is_none()
             && self.chat.is_empty()
+            && self.voice.is_empty()
     }
 }
 

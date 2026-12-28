@@ -638,6 +638,26 @@ pub fn prepare_videos(lua: &Lua) -> mlua::Result<bool> {
     }))
 }
 
+/// Where sound outside the graph is heard from, and what is right of it: the
+/// camera, or SoundService:SetListener's.
+pub(super) fn listener(w: &World) -> (glam::Vec3, glam::Vec3) {
+    use super::pref;
+    use rustudio_core::doc::xform_of;
+    let d = w.d();
+    let camera = d.workspace().and_then(|ws| pref(d, ws, "CurrentCamera").or_else(|| d.find_child(ws, "Camera")))
+        .and_then(|camera| xform_of(d, camera));
+    let (mut pos, mut right) = camera.map_or((glam::Vec3::ZERO, glam::Vec3::X), |c| (c.pos, c.rot.x_axis));
+    if let Some((mode, cf, target)) = w.input.sound_listener {
+        if let Some(listener) = cf.or_else(|| target.and_then(|t| xform_of(d, t))) {
+            pos = listener.pos;
+            if mode != 2 {
+                right = listener.rot.x_axis;
+            }
+        }
+    }
+    (pos, right)
+}
+
 /// Studio only spatializes a SurfaceGuiBase whose direct parent is a part
 ///. A ScreenGui or a SurfaceGui using only Adornee stays stereo.
 fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
@@ -658,17 +678,7 @@ fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
             break;
         }
         let Some(part) = xform_of(d, cur) else { break };
-        let camera = d.workspace().and_then(|ws| pref(d, ws, "CurrentCamera").or_else(|| d.find_child(ws, "Camera")))
-            .and_then(|camera| xform_of(d, camera));
-        let (mut pos, mut right) = camera.map_or((glam::Vec3::ZERO, glam::Vec3::X), |c| (c.pos, c.rot.x_axis));
-        if let Some((mode, cf, target)) = w.input.sound_listener {
-            if let Some(listener) = cf.or_else(|| target.and_then(|t| xform_of(d, t))) {
-                pos = listener.pos;
-                if mode != 2 {
-                    right = listener.rot.x_axis;
-                }
-            }
-        }
+        let (pos, right) = listener(w);
         let delta = part.pos - pos;
         let distance = delta.length();
         let scale = d.find_child(d.dom.root_ref(), "SoundService").map_or(1.0, |s| pf(d, s, "RolloffScale", 1.0));
@@ -682,10 +692,12 @@ fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
     (vol, vol)
 }
 
-/// Add the standalone tracks directly to the device block after graph routing.
+/// Add what plays outside the graph, the default voice and the standalone
+/// tracks, directly to the device block after graph routing.
 /// Opus and the mixer both run at 48 kHz. No decoder, resampler, or temporary
 /// per-video buffer is needed here, even across an in-block loop boundary.
 pub fn mix_video_frames(lua: &Lua, drop: usize, stereo: &mut [f32]) -> mlua::Result<()> {
+    super::voice::mix_default(lua, drop, stereo)?;
     let w = world(lua)?;
     if w.side != Side::Client && w.has_peer {
         return Ok(());

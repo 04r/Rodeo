@@ -30,8 +30,8 @@
 //!   Stop() keeps TimePosition.
 //!
 //! Where Studio has no backend offline (text-to-speech, speech-to-text,
-//! recording, voice, video capture), rustudio does what Studio does then:
-//! see media_misc.rs.
+//! recording, video capture), rustudio does what Studio does then: see
+//! media_misc.rs. The microphone and voice chat are in media_voice.rs.
 #![allow(unused_imports, unused_variables)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -59,6 +59,8 @@ mod misc;
 pub mod playback;
 #[path = "media_video.rs"]
 pub mod video;
+#[path = "media_voice.rs"]
+pub mod voice;
 
 use dsp::Buf;
 
@@ -473,7 +475,6 @@ pub struct Media {
     /// (emitter, listener) → the L/R gains the last block ended on.
     pans: HashMap<(Ref, Ref), (f32, f32)>,
     acoustics: acoustics::Acoustics,
-    access: HashMap<Ref, Vec<i64>>,
     carry: f64,
     actions: Vec<Action>,
     next_action: i64,
@@ -524,7 +525,6 @@ impl Default for Media {
             readers: HashMap::new(),
             pans: HashMap::new(),
             acoustics: Default::default(),
-            access: HashMap::new(),
             carry: 0.0,
             actions: Vec::new(),
             next_action: 0,
@@ -1191,8 +1191,8 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         "Write" if class == "AudioStreamWriter" => stream_write(lua, this, args),
         "Space" if class == "AudioStreamWriter" => stream_space(lua, this),
         "Read" | "Peek" if class == "AudioStreamReader" => stream_read(lua, this, args, name == "Read"),
-        "GetUserIdAccessList" if class == "AudioDeviceInput" => get_access(lua, this),
-        "SetUserIdAccessList" if class == "AudioDeviceInput" => set_access(lua, this, args),
+        "GetUserIdAccessList" if class == "AudioDeviceInput" => voice::get_access(lua, this),
+        "SetUserIdAccessList" if class == "AudioDeviceInput" => voice::set_access(lua, this, args),
         "GetMixerTime" if class == "SoundService" => {
             mixer_now(lua).map(|t| one(Value::Number(t)))
         }
@@ -1420,6 +1420,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(Media::default());
+    voice::install(lua);
     // *Async members yield on the task scheduler as Studio's do: they run,
     // then the calling thread waits a frame before getting the result.
     // (a waveform waits for its asset)
@@ -3291,44 +3292,6 @@ fn gain_at(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     Ok(one(Value::Number(g as f64)))
 }
 
-// ------------------------------------------------------------ device input
-
-fn get_access(lua: &Lua, r: Ref) -> mlua::Result<MultiValue> {
-    let l = media(lua)?.access.get(&r).cloned().unwrap_or_default();
-    Ok(one(Value::Table(lua.create_sequence_from(l)?)))
-}
-
-fn set_access(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
-    let t = match arg(args, 1) {
-        Value::Table(t) => t,
-        v => {
-            let ty = match v {
-                Value::Number(_) | Value::Integer(_) => "double",
-                Value::String(_) => "string",
-                Value::Boolean(_) => "bool",
-                Value::Nil => "nil",
-                _ => v.type_name(),
-            };
-            return Err(rt_err(format!("Unable to cast {ty} to Array")));
-        }
-    };
-    // Studio keeps the numbers (rounded), drops anything else.
-    let mut ids: Vec<i64> = Vec::new();
-    for v in t.sequence_values::<Value>() {
-        if let Some(n) = match v? {
-            Value::Number(n) => Some(n.round() as i64),
-            Value::Integer(i) => Some(i as i64),
-            _ => None,
-        } {
-            if !ids.contains(&n) {
-                ids.push(n);
-            }
-        }
-    }
-    media(lua)?.access.insert(r, ids);
-    Ok(MultiValue::new())
-}
-
 // -------------------------------------------------------------------- step
 
 const MAX_STEP_FRAMES: usize = dsp::RATE as usize / 4;
@@ -3374,6 +3337,9 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let _scope = rustudio_core::bench::scope("media_refresh");
             refresh(lua, true)?;
         }
+    }
+    if !edit {
+        voice::step(lua)?;
     }
     // Drain deferred Wire Connected / WiringChanged events from previous frame's moves/writes.
     let (later_conn, later_apart) = {
@@ -3537,7 +3503,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     }
     let frame_audio = {
         let _scope = rustudio_core::bench::scope("media_misc");
-        misc::prepare_videos(lua)?
+        misc::prepare_videos(lua)? || voice::is_default_heard(lua)?
     };
 
     // Render the graph for this frame. The side that plays it (an audible client,
@@ -4083,6 +4049,9 @@ fn in_mix(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
     let srcs = ctx.inputs.get(&(node, pin.to_string())).cloned().unwrap_or_default();
     let mut bufs = Vec::new();
     for (s, sn) in srcs {
+        if voice::is_own_voice(ctx.lua, s, node)? {
+            continue;
+        }
         if let Some(b) = output(ctx, s, &sn)? {
             bufs.push(b);
         }
@@ -4168,8 +4137,9 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
                 None
             }
         }
-        // No device / backend here (as Studio offline): nothing comes out.
-        "AudioDeviceInput" | "AudioTextToSpeech" => None,
+        "AudioDeviceInput" => voice::output(lua, node, n)?,
+        // No backend here (as Studio offline): nothing comes out.
+        "AudioTextToSpeech" => None,
         // What Write() buffered, this block's share (see "stream pair").
         "AudioStreamWriter" => ctx.streams.get(&node).cloned(),
         // A VideoPlayer's soundtrack (Opus, media_video.rs) at its TimePosition.

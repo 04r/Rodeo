@@ -1487,6 +1487,7 @@ fn update_is_empty(update: &Update) -> bool {
         && update.char_impulses.is_empty()
         && update.kicked.is_none()
         && update.chat.is_empty()
+        && update.voice.is_empty()
 }
 
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
@@ -1496,6 +1497,12 @@ fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
             for call in update.calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
                 let mut frame = Update::empty();
                 frame.calls.push(call);
+                link.send(encode(&frame)?, true)?;
+            }
+            // (as many packets as surely fit one datagram)
+            for packets in std::mem::take(&mut update.voice).chunks(mech::VOICE_PACKETS_PER_DATAGRAM) {
+                let mut frame = Update::empty();
+                frame.voice = packets.to_vec();
                 link.send(encode(&frame)?, true)?;
             }
         if update_is_empty(&update) {
@@ -1763,6 +1770,11 @@ impl Peer {
             .drain(..)
             .filter_map(|(sender, line)| Some((sender, line.carried(|c| s.map.s2c.get(&c).copied())?)))
             .collect();
+        let voice = proxy
+            .voice
+            .drain(..)
+            .filter_map(|(speaker, packet)| Some((*s.map.s2c.get(&speaker)?, packet)))
+            .collect();
         let streamed = self
             .streams
             .extract_if(.., |(_, done)| done.load(Ordering::Acquire))
@@ -1881,6 +1893,7 @@ impl Peer {
             char_impulses,
             kicked,
             chat,
+            voice,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             rustudio_core::load_trace::mark("session: join sent");
@@ -2914,6 +2927,11 @@ impl Guest {
                     _ => {}
                 }
             }
+            for (speaker, packet) in frame.voice {
+                if let Some(speaker) = remap(speaker) {
+                    rustudio_engine::runtime::domains::media::voice::receive(&rt.lua, speaker, packet);
+                }
+            }
             for (sender, line) in frame.chat {
                 if let Some(line) = line.carried(remap) {
                     rustudio_engine::runtime::domains::players_chat::client_receive(&rt.lua, sender, &line);
@@ -3097,6 +3115,7 @@ impl Guest {
                     || !frame.char_impulses.is_empty()
                     || !frame.calls.is_empty()
                     || !frame.chat.is_empty()
+                    || !frame.voice.is_empty()
                     || !frame.bodies.is_empty()
                     || frame
                         .changes
@@ -3375,6 +3394,11 @@ impl Guest {
             for (button, click, args) in std::mem::take(&mut s.pending_guest_gui_buttons) {
                 guest_actions.push(wire::GuestAction::GuiButton { button, click, args });
             }
+        }
+        let said = game.take_voice();
+        guest_actions.extend(said.active.map(wire::GuestAction::VoiceActive));
+        for packet in said.packets {
+            self.link.send(ToHost::Action(vec![wire::GuestAction::Voice(packet)]), true)?;
         }
         if !guest_actions.is_empty() {
             self.link.send_with_host_wake(ToHost::Action(guest_actions), false, true)?;
@@ -9775,6 +9799,195 @@ mod parallel_solo_parity_tests {
             }
             assert_eq!(host.run_luau(Side::Server, "table.clear(_G.got)"), None);
         }
+    }
+
+    /// A person's allowed microphone with a steady sound.
+    fn humming() -> Arc<rustudio_engine::microphone::Microphone> {
+        use rustudio_engine::microphone::{Device, Microphone, Ring};
+        let open = |ring: Arc<Ring>| {
+            let (start, mut made) = (Instant::now(), 0);
+            Ok(Device {
+                rate: 44_100,
+                is_lost: Box::new(move || {
+                    let due = (start.elapsed().as_secs_f64() * 44_100.0) as usize;
+                    ring.push((made..due).map(|i| (i as f32 * 0.03).sin() * 0.5));
+                    made = due;
+                    false
+                }),
+                stream: Box::new(()),
+            })
+        };
+        let microphone = Microphone::new(open, || rustudio_core::rustudio_settings::Permission::Allowed);
+        microphone.arm();
+        microphone
+    }
+
+    /// The default voice end to end: each player hears the other and not
+    /// itself, as the server's access list allows, whatever a client sends.
+    #[test]
+    fn two_players_hear_each_other_as_the_server_allows() {
+        use rustudio_engine::{runtime::domains::media::voice, voice_stream::Packet};
+        let new_game = || {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            game.keep_game_settings = false;
+            game
+        };
+        let mut host = new_game();
+        host.doc.ensure_services();
+        let root = host.doc.dom.root_ref();
+        let enabled = rbx_dom_weak::types::Enum::from_u32(2);
+        host.doc.dom.insert(root, InstanceBuilder::new("VoiceChatService").with_property("UseAudioApi", enabled));
+        host.start_play_multi_hosted(2, &mut (), false, None);
+        let mut peers = Vec::new();
+        let mut clients = Vec::new();
+        for name in ["Player1", "Player2"] {
+            let (peer_link, guest_link) = local_pair();
+            let slot = host.add_play_slot(&mut (), true).expect("a slot");
+            peers.push(Peer::new_local(host.play.as_ref().unwrap().client_ids[slot], peer_link));
+            clients.push((new_game(), Guest::new_local(guest_link, name.into(), None)));
+        }
+        host.server_front();
+        host.play.as_mut().unwrap().showing = Side::Server;
+        host.sync_audio_mutes();
+        host.shown_front();
+        let kb = PlayKeyboard::unfocused();
+        let mut run = |host: &mut Game, clients: &mut Vec<(Game, Guest)>, steps: usize| {
+            for _ in 0..steps {
+                let began = Instant::now();
+                receive_local_peers(host, &mut peers, &mut ());
+                host.step_play(1.0 / 60.0, &mut (), &kb, false);
+                publish_local_peers(host, &mut peers, &mut ());
+                for (game, guest) in clients.iter_mut() {
+                    guest.tick_with_keyboard(game, &mut (), &kb, 1.0 / 60.0, true).unwrap();
+                }
+                // (the microphones run in real time)
+                std::thread::sleep(Duration::from_micros(16_667).saturating_sub(began.elapsed()));
+            }
+        };
+        run(&mut host, &mut clients, 60);
+        let microphones = [humming(), humming()];
+        for ((game, _), microphone) in clients.iter_mut().zip(&microphones) {
+            game.with_side(Side::Client, |rt, _, _| voice::use_microphone(&rt.lua, microphone));
+            let meters = r#"
+                _G.meters = {}
+                for _, player in game:GetService("Players"):GetPlayers() do
+                    local meter = Instance.new("AudioAnalyzer")
+                    meter.Parent = workspace
+                    local wire = Instance.new("Wire")
+                    wire.SourceInstance = player:WaitForChild("AudioDeviceInput", 1)
+                    wire.TargetInstance = meter
+                    wire.Parent = meter
+                    _G.meters[player.Name] = meter
+                end
+                assert(_G.meters.Player1 and _G.meters.Player2)"#;
+            assert_eq!(game.run_luau(Side::Client, meters), None);
+        }
+        let hears = |clients: &mut Vec<(Game, Guest)>, listener: usize, speaker: usize| {
+            let expr = format!("_G.meters.Player{speaker}.RmsLevel > 0.1");
+            LocalSoloPair::eval(&mut clients[listener - 1].0, Side::Client, &expr) == "true"
+        };
+        run(&mut host, &mut clients, 60);
+        assert!(hears(&mut clients, 1, 2) && hears(&mut clients, 2, 1), "both speak");
+        let server = |host: &mut Game, expr: &str| LocalSoloPair::eval(host, Side::Server, expr);
+        assert_eq!(server(&mut host, "game.Players.Player1.AudioDeviceInput.Active"), "true");
+        // The character's emitter carries the voice to the others' listeners.
+        let emitter = "(function() local w = game.Players.Player1.AudioDeviceInput:GetConnectedWires('Output')[1] \
+            return w.TargetInstance.ClassName .. ' ' .. tostring(w.TargetInstance.Parent == game.Players.Player1.Character) end)()";
+        assert_eq!(server(&mut host, emitter), "AudioEmitter true");
+
+        // Player 1 is for nobody: player 2 stops hearing it, player 1 goes on.
+        let deny = r#"
+            local input = game.Players.Player1.AudioDeviceInput
+            input.AccessType = Enum.AccessModifierType.Allow
+            input:SetUserIdAccessList({ 12345 })"#;
+        assert_eq!(host.run_luau(Side::Server, deny), None);
+        run(&mut host, &mut clients, 30);
+        assert!(hears(&mut clients, 1, 2) && !hears(&mut clients, 2, 1), "the list is refused");
+        let list = "game.Players.Player1.AudioDeviceInput:GetUserIdAccessList()[1]";
+        assert_eq!(LocalSoloPair::eval(&mut clients[1].0, Side::Client, list), "12345");
+        // Its client can't change that: the server never passes it on.
+        // (whose packets each player is about to get)
+        let packets = |host: &mut Game| {
+            host.server_front();
+            let heard: Vec<Vec<String>> = (0..2)
+                .map(|idx| {
+                    host.swap_client(idx);
+                    let world = host.play.as_mut().unwrap().client.as_mut().unwrap().world.as_mut().unwrap();
+                    let voice = std::mem::take(&mut world.play_peer.as_mut().unwrap().voice);
+                    voice.into_iter().map(|(who, _)| host.doc.dom.get_by_ref(who).unwrap().name.clone()).collect()
+                })
+                .collect();
+            host.shown_front();
+            heard
+        };
+        let speak = |host: &mut Game, idx: usize, count: usize, size: usize| {
+            host.server_front();
+            host.swap_client(idx);
+            let packet = |seq| wire::GuestAction::Voice(Packet { seq, opus: vec![8; size] });
+            host.apply_peer_actions((0..count as u32).map(packet).collect());
+            host.shown_front();
+        };
+        packets(&mut host);
+        speak(&mut host, 0, 5, 60);
+        assert!(packets(&mut host).concat().is_empty(), "player 1 is not passed on");
+
+        // A flood is cut to the allowance, a packet too long never passes,
+        // and what arrives is always the sending connection's player.
+        speak(&mut host, 1, 5, mech::VOICE_MAX_PACKET_BYTES + 1);
+        assert!(packets(&mut host).concat().is_empty(), "too long");
+        speak(&mut host, 1, 1000, 60);
+        let heard = packets(&mut host);
+        assert!((1..=mech::VOICE_BURST_PACKETS as usize).contains(&heard[0].len()), "{} passed", heard[0].len());
+        assert!(heard[0].iter().all(|who| who == "Player2") && heard[1].is_empty(), "{heard:?}");
+
+        // Back to everyone; then player 2 leaves the conversation.
+        let allow = "game.Players.Player1.AudioDeviceInput.AccessType = Enum.AccessModifierType.Deny \
+            game.Players.Player2.AudioDeviceInput.Muted = true";
+        assert_eq!(host.run_luau(Side::Server, allow), None);
+        run(&mut host, &mut clients, 45);
+        assert!(!hears(&mut clients, 1, 2) && hears(&mut clients, 2, 1), "only player 1 speaks");
+        assert!(microphones[0].status().is_open && !microphones[1].status().is_open);
+
+        // A respawned character speaks too.
+        let old = server(&mut host, "game.Players.Player1.Character:GetFullName()");
+        assert_eq!(host.run_luau(Side::Server, "game.Players.Player1:LoadCharacterAsync()"), None, "{old}");
+        run(&mut host, &mut clients, 60);
+        assert_eq!(server(&mut host, emitter), "AudioEmitter true");
+    }
+
+    /// Voice goes in datagrams of its own, each small enough to be one, and a
+    /// guest that sends the host's form of it (with a speaker) is refused.
+    #[test]
+    fn voice_travels_unreliably_and_a_named_speaker_is_refused() {
+        use rustudio_engine::voice_stream::Packet;
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let guest = Link::connect(listener.addr(), &listener.invite()).unwrap();
+        let start = Instant::now();
+        let host = loop {
+            if let Some(link) = listener.accept() {
+                break link;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+        };
+        let packet = |seq| Packet { seq, opus: vec![0xff; mech::VOICE_MAX_PACKET_BYTES] };
+        let mut update = Update::empty();
+        update.voice = (0..10).map(|seq| (Ref::new(), packet(seq))).collect();
+        let voice = update.voice.clone();
+        send_update(&host, update).unwrap();
+        let mut heard = Vec::new();
+        while heard.len() < voice.len() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{} of {}", heard.len(), voice.len());
+            let Some(frame) = guest.recv().unwrap() else { continue };
+            assert!(frame.len() <= 1200, "{} bytes", frame.len());
+            assert!(decode_within::<ToHost>(&frame, MAX_GUEST_FRAME_BYTES).is_err(), "taken from a guest");
+            heard.extend(decode::<Update>(&frame).unwrap().voice);
+        }
+        heard.sort_by_key(|(_, p)| p.seq);
+        assert_eq!(heard, voice);
+        // What a guest sends instead.
+        let said = encode(&ToHost::Action(vec![wire::GuestAction::Voice(packet(1))])).unwrap();
+        assert!(matches!(decode::<ToHost>(&said).unwrap(), ToHost::Action(a) if a == [wire::GuestAction::Voice(packet(1))]));
     }
 
     #[test]

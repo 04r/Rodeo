@@ -44,6 +44,8 @@ use rustudio_render::scene::f32_of;
 pub(crate) mod network;
 #[path = "play_game.rs"]
 pub mod game;
+#[path = "play_voice.rs"]
+mod voice;
 #[path = "play_drag.rs"]
 mod drag_input;
 #[path = "play_humanoid.rs"]

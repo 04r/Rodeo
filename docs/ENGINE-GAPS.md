@@ -83,6 +83,7 @@ are estimates. Windows and browser decoding and browser audio output remain open
 | AudioWindSynthesizer.Profile and its height | the three profiles sound different; how they sound is an estimate |
 | AudioSearchParams.Title | sent as the artist and album are; not checked against the service |
 | CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
+| AudioDeviceInput, VoiceChatService.UseAudioApi, EnableDefaultVoice and DefaultDistanceAttenuation | **done** between rustudio players ([Voice chat](VOICE-CHAT.md)). Roblox's own voice servers can't be joined. Open: echo cancellation, the browser version |
 | Acoustic simulation (SoundService.AcousticSimulationEnabled, OcclusionEnabled, DiffractionEnabled, ReverbEnabled, BasePart.AudioCanCollide) | walls muffle, sound bends around edges and rooms echo, for AudioEmitters heard by AudioListeners. Roblox documents the switches, not the model: how strong each part is, is an estimate. Sounds only get muffled |
 
 ## InputBinding.UIButton (buttons bound to input actions)

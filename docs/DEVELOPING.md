@@ -38,8 +38,8 @@ Use `--play-host IP:PORT --play-invite NEW_FILE` with a place to start a
 native network playtest. Join from a second process with
 `--play-connect IP:PORT --play-invite FILE`. The invitation grants
 access to the running session. Use the same build on both ends. The host
-and guest use RPL5 to carry chat messages and commands.
-RPL2 to RPL4 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
+and guest use RPL6, which carries voice chat.
+RPL2 to RPL5 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
 for a local example, test commands and limits.
 
 Mostly for automated testing and benchmarking.
@@ -217,6 +217,14 @@ shown only when the run fails. The self-test's last step opens your place
 (set `RUSTUDIO_PERF_PLACE` to a local place file) read-only,
 plays it for 5 s and records the average and 1%-low frame times.
 
+## Voice chat and the microphone
+
+[VOICE-CHAT.md](VOICE-CHAT.md) says what works and when the microphone is on.
+`crates/rustudio-engine/src/microphone.rs` is the only code that opens it, and
+only after `Microphone::arm`, which the windowed apps call for runs a person
+drives. Tests give a client their own `Microphone` with a made-up device
+(`media::voice::use_microphone`) and never touch the real one.
+
 ## Which crate do I edit?
 
 | Package | Edit here for |
@@ -318,6 +326,8 @@ rsync -rlp --checksum --delete --exclude=/target --exclude=/.git ./ HOST:BUILD_F
 | `crates/rustudio-engine/src/runtime_ext.rs`, `crates/rustudio-engine/src/library.luau` | engine members beyond the core API (ClickDetector, Sound, Mouse, tags, raycasts…) and services written in Luau (TweenService, Debris, DataStores…) |
 | `crates/rustudio-player/src/play_game.rs` | in-game interaction in Play: clicks, chat, tools and hotbar, explosions, sounds, NPC MoveTo |
 | `crates/rustudio-core/src/terrain.rs`, `crates/rustudio-engine/src/audio.rs` | voxel terrain (SmoothGrid) decoding and meshing; sound playback (rodio) |
+| `crates/rustudio-engine/src/microphone.rs`, `crates/rustudio-engine/src/voice_stream.rs`, `crates/rustudio-engine/src/opus.rs` | the microphone and when it may be open; voice packets, jitter and clock differences; the Opus codec and .opus files |
+| `crates/rustudio-engine/src/domains/media_voice.rs`, `crates/rustudio-player/src/play_voice.rs`, `crates/rustudio-player/src/microphone_ui.rs` | AudioDeviceInput, VoiceChatService's default voice and who hears whom; the server passing voices on; the question and the button over the game |
 | `crates/rustudio-core/src/bench.rs` | frame-time measurement and the section timers |
 | `crates/rustudio-engine/src/gui.rs`, `crates/rustudio-engine/src/gui_walk.rs`, `crates/rustudio-engine/src/gui_input.rs` | GUIs: fonts, images, rich text; layout and drawing of one GUI; placing GUIs on screen / surfaces / billboards and the mouse and keyboard |
 | `crates/rustudio-core/src/fbx.rs` | binary FBX reader and the Roblox-style import for `LoadAsset` |
