@@ -1510,8 +1510,7 @@ pub const AUDIO_DEVICE_RETRY_MAX_SECS: f64 = 8.0; // and at most this long, so h
 // studs from the source: walls of Wood, Fabric, Glass, Concrete and Metal, 1
 // to 16 studs of Concrete, two walls, a closed box, and ways around up to 10
 // studs longer. Not measured: longer ways, more than two walls, meshes,
-// Terrain, and what turning only diffraction or occlusion off does. The rest,
-// rooms included, is an estimate.
+// and Terrain. The rest, rooms included, is an estimate.
 pub const ACOUSTIC_RAYS_PER_FRAME: usize = 64; // most rays a frame, for all emitters and listeners together (estimated)
 pub const ACOUSTIC_REFRESH_SECS: f64 = 0.05; // how old a pair's path gets before it is traced again (estimated)
 pub const ACOUSTIC_SETTLE_SECS: f32 = 0.08; // how fast the sound follows what was traced (estimated)

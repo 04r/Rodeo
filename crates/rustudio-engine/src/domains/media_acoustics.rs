@@ -5,11 +5,11 @@
 //! It runs for an emitter and a listener that both have
 //! AcousticSimulationEnabled (new ones have), while
 //! SoundService.AcousticSimulationEnabled is on (it is off in a new place).
-//! OcclusionEnabled, DiffractionEnabled and ReverbEnabled
-//! (Enum.SimulationMode) turn one part on or off on either of them; Default
-//! asks SoundService's property of that name. SimulationFidelity None,
-//! the deprecated spelling, is off too. Parts take part by AudioCanCollide
-//! and their material's AcousticAbsorption.
+//! SimulationFidelity None, the deprecated spelling, is off too.
+//! OcclusionEnabled, DiffractionEnabled and ReverbEnabled are kept but change
+//! nothing, which matches Studio's observed behaviour.
+//! BaseParts take part by AudioCanCollide: walls by their density and
+//! thickness, a room by its materials' AcousticAbsorption.
 //!
 //! The rays are cast on the game thread, at most ACOUSTIC_RAYS_PER_FRAME a
 //! frame, the longest waiting first, and what they find is approached
@@ -41,15 +41,7 @@ pub(super) struct Path {
     pub send: f32,
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Parts {
-    occlusion: bool,
-    diffraction: bool,
-    reverb: bool,
-}
-
 struct Pair {
-    parts: Parts,
     ends: [Vec3; 2],
     traced_at: f64,
     /// Which side of an obstacle is searched next.
@@ -149,22 +141,6 @@ fn is_on(d: &Document, r: Ref) -> bool {
     pb(d, r, "AcousticSimulationEnabled", true) && pe(d, r, "SimulationFidelity", 1) == 1
 }
 
-/// Which parts run between `em` and `li`, `defaults` being SoundService's.
-fn parts(d: &Document, defaults: Parts, em: Ref, li: Ref) -> Parts {
-    let part = |k: &str, default: bool| {
-        [em, li].into_iter().all(|r| match pe(d, r, k, 0) {
-            1 => true,
-            2 => false,
-            _ => default,
-        })
-    };
-    Parts {
-        occlusion: part("OcclusionEnabled", defaults.occlusion),
-        diffraction: part("DiffractionEnabled", defaults.diffraction),
-        reverb: part("ReverbEnabled", defaults.reverb),
-    }
-}
-
 /// The instance whose own parts don't stand between it and its sound: the
 /// model `r` is in (a character), else its part.
 fn body(d: &Document, r: Ref) -> Ref {
@@ -259,13 +235,12 @@ pub(super) fn step(lua: &Lua, lists: &NodeLists, dt: f64) -> mlua::Result<()> {
     done
 }
 
-/// (emitter, its position, its body), (the same of a listener), and what
-/// runs between them.
-type Wanted = ((Ref, Vec3, Ref), (Ref, Vec3, Ref), Parts);
+/// (emitter, its position, its body), and the same of a listener.
+type Wanted = ((Ref, Vec3, Ref), (Ref, Vec3, Ref));
 
 /// The pairs that are simulated and close enough to be heard.
 fn wanted(lua: &Lua, lists: &NodeLists) -> mlua::Result<Vec<Wanted>> {
-    let defaults = {
+    {
         let w = world(lua)?;
         let d = w.d();
         let listens = lists.listeners.iter().any(|&li| is_on(d, li)) && lists.emitters.iter().any(|&em| is_on(d, em));
@@ -276,30 +251,22 @@ fn wanted(lua: &Lua, lists: &NodeLists) -> mlua::Result<Vec<Wanted>> {
         if !pb(d, ss, "AcousticSimulationEnabled", false) {
             return Ok(Vec::new());
         }
-        Parts {
-            occlusion: pb(d, ss, "OcclusionEnabled", true),
-            diffraction: pb(d, ss, "DiffractionEnabled", true),
-            reverb: pb(d, ss, "ReverbEnabled", true),
-        }
-    };
+    }
     let mut out = Vec::new();
     let place = |r: Ref| -> mlua::Result<Option<(Xform, Ref)>> {
         if !is_on(world(lua)?.d(), r) {
             return Ok(None);
         }
-        let Some(f) = node_frame(lua, r, false)? else { return Ok(None) };
-        let w = world(lua)?;
-        let at = pref(w.d(), r, "PositionInstance").filter(|_| pe(w.d(), r, "PositionType", 0) == 1).unwrap_or(r);
-        Ok(Some((f, body(w.d(), at))))
+        let Some(f) = node_frame(lua, r)? else { return Ok(None) };
+        Ok(Some((f, body(world(lua)?.d(), r))))
     };
     for &li in &lists.listeners {
         let Some((fl, ears)) = place(li)? else { continue };
         for &em in &lists.emitters {
             let Some((fe, source)) = place(em)? else { continue };
             let w = world(lua)?;
-            let p = parts(w.d(), defaults, em, li);
-            if p != Parts::default() && gain_between(w.d(), (em, &fe), (li, &fl)) > 1e-4 {
-                out.push(((em, fe.pos, source), (li, fl.pos, ears), p));
+            if gain_between(w.d(), (em, &fe), (li, &fl)) > 1e-4 {
+                out.push(((em, fe.pos, source), (li, fl.pos, ears)));
             }
         }
     }
@@ -308,13 +275,13 @@ fn wanted(lua: &Lua, lists: &NodeLists) -> mlua::Result<Vec<Wanted>> {
 
 fn trace(lua: &Lua, a: &mut Acoustics, wanted: &[Wanted]) -> mlua::Result<()> {
     let now = world(lua)?.time;
-    let live: rustc_hash::FxHashSet<(Ref, Ref)> = wanted.iter().map(|((e, ..), (l, ..), _)| (*e, *l)).collect();
+    let live: rustc_hash::FxHashSet<(Ref, Ref)> = wanted.iter().map(|((e, ..), (l, ..))| (*e, *l)).collect();
     a.pairs.retain(|k, _| live.contains(k));
-    a.rooms.retain(|l, _| wanted.iter().any(|(_, (li, ..), p)| li == l && p.reverb));
+    a.rooms.retain(|l, _| wanted.iter().any(|(_, (li, ..))| li == l));
     let mut rays = Rays { lua, left: mech::ACOUSTIC_RAYS_PER_FRAME };
     // Rooms first: a few directions of each a frame.
-    for (_, (li, ears, own), p) in wanted {
-        if p.reverb && rays.left > mech::ACOUSTIC_RAYS_PER_FRAME / 2 {
+    for (_, (li, ears, own)) in wanted {
+        if rays.left > mech::ACOUSTIC_RAYS_PER_FRAME / 2 {
             let room = a.rooms.entry(*li).or_insert_with(|| Room::new(*ears));
             if room.traced_at < now {
                 room.traced_at = now;
@@ -324,13 +291,12 @@ fn trace(lua: &Lua, a: &mut Acoustics, wanted: &[Wanted]) -> mlua::Result<()> {
     }
     let mut due: Vec<&Wanted> = wanted.iter().collect();
     let age = |a: &Acoustics, w: &Wanted| a.pairs.get(&(w.0 .0, w.1 .0)).map_or(f64::INFINITY, |p| now - p.traced_at);
-    due.retain(|w| age(a, w) >= mech::ACOUSTIC_REFRESH_SECS || a.pairs.get(&(w.0 .0, w.1 .0)).is_some_and(|p| p.parts != w.2));
+    due.retain(|w| age(a, w) >= mech::ACOUSTIC_REFRESH_SECS);
     due.sort_by(|x, y| age(a, y).total_cmp(&age(a, x)));
-    for ((em, source, body_e), (li, ears, body_l), parts) in due {
+    for ((em, source, body_e), (li, ears, body_l)) in due {
         let open = Path { gain: 1.0, hz: OPEN_HZ, from: *source, send: 0.0 };
         let is_new = !a.pairs.contains_key(&(*em, *li));
         let pair = a.pairs.entry((*em, *li)).or_insert_with(|| Pair {
-            parts: *parts,
             ends: [*source, *ears],
             traced_at: f64::NEG_INFINITY,
             side: 0,
@@ -343,7 +309,6 @@ fn trace(lua: &Lua, a: &mut Acoustics, wanted: &[Wanted]) -> mlua::Result<()> {
             // (heard as in the open until its turn comes)
             continue;
         }
-        pair.parts = *parts;
         pair.traced_at = now;
         pair.ends = [*source, *ears];
         pair.look(&mut rays, &[*body_e, *body_l])?;
@@ -360,13 +325,13 @@ impl Pair {
         let (mut gain, mut hz, mut from) = (1.0, OPEN_HZ, source);
         let len = source.distance(ears);
         let mut wall = None;
-        if self.parts.occlusion && len > 0.5 {
+        if len > 0.5 {
             let mass;
             (mass, wall) = rays.through(source, ears, skip)?;
             hz = (mech::ACOUSTIC_MUFFLE_HZ * mass.powf(-mech::ACOUSTIC_MUFFLE_POWER)).clamp(mech::ACOUSTIC_MUFFLE_MIN_HZ, OPEN_HZ);
         }
         match wall {
-            Some(at) if self.parts.diffraction => {
+            Some(at) => {
                 if let Some(edge) = self.way_around(rays, at, skip)? {
                     let longer = source.distance(edge) + edge.distance(ears) - len;
                     let bent = dsp::db(-mech::ACOUSTIC_DETOUR_LOSS_DB * longer / (longer + 1.0));
@@ -376,9 +341,9 @@ impl Pair {
                     }
                 }
             }
-            _ => self.detour = None,
+            None => self.detour = None,
         }
-        self.goal = Path { gain, hz, from, send: if self.parts.reverb { gain.sqrt() } else { 0.0 } };
+        self.goal = Path { gain, hz, from, send: gain.sqrt() };
         Ok(())
     }
 

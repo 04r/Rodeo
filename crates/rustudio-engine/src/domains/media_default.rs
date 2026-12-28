@@ -1,9 +1,7 @@
 //! The client's default AudioListener (SoundService.DefaultListenerLocation).
 //!
-//! Roblox makes it in a CoreScript, `CoreScripts/DefaultListenerLocation`,
-//! which StarterScript starts when the engine has the feature
-//! `SoundServiceControlsDefaultListenerLocation`. Where that script is there
-//! it runs, and the engine says it has the feature. Without CoreScripts
+//! Roblox's CoreScripts make it (`CoreScripts/DefaultListenerLocation`). Where
+//! that script is there it runs. Without CoreScripts
 //! (turned off, no Studio install, or they failed to start) the client runs
 //! `default_listener.luau` instead, which makes the same listener. Only one of
 //! the two ever runs, so there is never a second default listener.
@@ -12,7 +10,7 @@ use super::*;
 /// The CoreScript that makes the listener.
 pub const CORE_SCRIPT: &str = "CoreScripts/DefaultListenerLocation";
 
-/// `GetEngineFeature("SoundServiceControlsDefaultListenerLocation")`.
+/// Whether the CoreScripts make the listener.
 pub fn is_core_scripts_job(lua: &Lua) -> bool {
     world(lua).is_ok_and(|w| w.core_scripts.scripts.contains_key(CORE_SCRIPT))
 }

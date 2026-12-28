@@ -73,41 +73,49 @@ fn rms(c: &[f32]) -> f32 {
     (c.iter().map(|s| s * s).sum::<f32>() / c.len().max(1) as f32).sqrt()
 }
 
-/// PositionInstance moves an emitter and a listener for the volume and the
-/// angle curve too, not only for the panning, also when the parent has no
-/// position. GetAudibilityFor keeps reading the parents, as measured.
+/// PositionType of an emitter and a listener is kept and signals, each change
+/// says in Output that it isn't enabled, and the parent's place still counts.
 #[test]
-fn position_instance_places_emitters_and_listeners() {
+fn position_type_is_kept_but_moves_nothing() {
     tests_store_tone("rbxassetid://9900014001", 5.0);
     let rt = client(
         r#"
-        here, near, far = at(0, 0, 0), at(0, 0, -8), at(0, 0, -80)
-        ear = node("AudioListener", {}, here)
+        ear = node("AudioListener", {}, at(0, 0, 0))
         out = node("AudioDeviceOutput")
         wire(ear, out)
-        em = node("AudioEmitter", {}, node("Folder"))
+        em = node("AudioEmitter", {}, at(0, 0, -8))
         p = node("AudioPlayer", { Asset = "rbxassetid://9900014001", Looping = true })
         wire(p, em)
         p:Play()
+        signals = 0
+        for _, n in { em, ear } do
+            n:GetPropertyChangedSignal("PositionType"):Connect(function() signals += 1 end)
+        end
         "#,
     );
-    let mut loud = |code: &str| {
+    let loud = |code: &str| {
         run(&rt, code);
         listen(&rt, 3);
         listen(&rt, 3).first().map_or(0.0, |c| rms(c))
     };
-    assert_eq!(loud(""), 0.0, "a Folder has no position");
-    let near = loud("em.PositionType = Enum.EmitterPositionType.Instance em.PositionInstance = near");
-    let far = loud("em.PositionInstance = far");
-    assert!(near > 0.05 && (near / far - 10.0).abs() < 0.3, "8 studs {near}, 80 studs {far}");
-    // The listener goes to where the emitter was near.
-    let moved = loud("ear.PositionType = Enum.ListenerPositionType.Instance ear.PositionInstance = at(0, 0, -72)");
-    assert!((moved / near - 1.0).abs() < 0.02, "{moved} {near}");
-    // Turned away, with a curve that only hears ahead.
-    let behind = loud("far.CFrame = CFrame.new(0, 0, -80) em:SetAngleAttenuation({ [0] = 1, [90] = 0 })");
-    assert!(behind < 1e-4, "{behind}");
-    let ahead = loud("far.CFrame = CFrame.new(0, 0, -80) * CFrame.Angles(0, math.pi, 0)");
-    assert!((ahead / near - 1.0).abs() < 0.02, "{ahead} {near}");
+    let said = |class: &str| {
+        let text = format!("{class}.PositionType is not enabled yet.");
+        world(&rt.lua).unwrap().output.iter().filter(|(l, t)| *l == Level::Error && t.contains(&text)).count()
+    };
+    let before = loud("");
+    let after = loud(
+        r#"
+        em.PositionInstance, ear.PositionInstance = at(0, 0, -80), at(0, 0, 80)
+        em.PositionType = Enum.EmitterPositionType.Instance
+        em.PositionType = Enum.EmitterPositionType.Instance
+        ear.PositionType = Enum.ListenerPositionType.Instance
+        "#,
+    );
+    assert!(before > 0.05 && (after / before - 1.0).abs() < 1e-3, "{before} {after}");
+    assert_eq!((said("AudioEmitter"), said("AudioListener")), (1, 1), "once a change");
+    run(&rt, "assert(em.PositionType == Enum.EmitterPositionType.Instance and signals == 2, signals)");
+    assert_eq!(loud("em.PositionType = Enum.EmitterPositionType.Parent em.Parent = node('Folder')"), 0.0, "a Folder has no position");
+    assert_eq!(said("AudioEmitter"), 2);
 }
 
 /// A sound shorter than DelayTime still gets every echo, and once the delay
@@ -361,7 +369,6 @@ fn simulated(code: &str) -> Runtime {
         if floor then floor:Destroy() end
         ss = game:GetService("SoundService")
         ss.AcousticSimulationEnabled = true
-        ss.OcclusionEnabled, ss.DiffractionEnabled, ss.ReverbEnabled = true, true, false
         ear = node("AudioListener", {{}}, at(0, 50, 0))
         out = node("AudioDeviceOutput")
         wire(ear, out)
@@ -397,14 +404,19 @@ fn walls_muffle_a_simulated_emitter() {
         "ss.AcousticSimulationEnabled = false",
         "em.AcousticSimulationEnabled = false",
         "ear.SimulationFidelity = Enum.AudioSimulationFidelity.None",
-        "ear.OcclusionEnabled = Enum.SimulationMode.Disabled",
-        "ss.OcclusionEnabled = false",
     ] {
         let heard = level(&format!("w = wall({big}, Enum.Material.Concrete) {off}"));
         assert!((heard - 1.0).abs() < 1e-3, "{off}: {heard}");
     }
-    let forced = level(&format!("wall({big}, Enum.Material.Concrete) ss.OcclusionEnabled = false for _, n in {{ ear, em }} do n.OcclusionEnabled = Enum.SimulationMode.Enabled end"));
-    assert!(forced < 0.45, "on for these two: {forced}");
+    // The switches of its parts change nothing.
+    let plain = level(&format!("wall({big}, Enum.Material.Concrete)"));
+    let switched = level(&format!(
+        r#"wall({big}, Enum.Material.Concrete)
+        for _, k in {{ "OcclusionEnabled", "DiffractionEnabled", "ReverbEnabled" }} do
+            ss[k], ear[k], em[k] = false, Enum.SimulationMode.Disabled, Enum.SimulationMode.Disabled
+        end"#
+    ));
+    assert!(plain < 0.45 && (switched / plain - 1.0).abs() < 1e-3, "{plain} {switched}");
     // CanQuery and CanCollide are other matters.
     let ghost = level(&format!("w = wall({big}, Enum.Material.Concrete) w.CanCollide = false w.CanQuery = false w.CanTouch = false"));
     assert!(ghost < 0.45, "{ghost}");
@@ -442,7 +454,7 @@ fn sound_comes_around_an_edge() {
     // A wall from far left to 2 studs right of the straight line.
     let half = "local w = wall(Vector3.new(400, 400, 1), Enum.Material.Concrete) w.Position = Vector3.new(-198, 50, -10)";
     let bent = settled(&simulated(half));
-    let blocked = settled(&simulated(&format!("{half} ss.DiffractionEnabled = false")));
+    let blocked = settled(&simulated("wall(Vector3.new(400, 400, 1), Enum.Material.Concrete)"));
     assert!(bent[0] + bent[1] > 1.3 * (blocked[0] + blocked[1]), "{bent:?} {blocked:?}");
     assert!(bent[1] > bent[0] * 1.05, "from the open side: {bent:?}");
     assert!((blocked[1] / blocked[0] - 1.0).abs() < 0.02, "straight through: {blocked:?}");
@@ -453,7 +465,7 @@ fn sound_comes_around_an_edge() {
 #[test]
 fn a_room_echoes() {
     let after = |code: &str| {
-        let rt = simulated(&format!("ss.ReverbEnabled = true {code}"));
+        let rt = simulated(code);
         listen(&rt, 60);
         run(&rt, "p:Stop()");
         listen(&rt, 6);

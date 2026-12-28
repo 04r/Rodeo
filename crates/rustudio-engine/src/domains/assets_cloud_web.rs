@@ -357,7 +357,6 @@ M.SearchAudioAsync=function(self,p)
     if p.MaxDuration>0 then filters.maxDurationSeconds=p.MaxDuration end
     if p.Artist~='' then filters.artist=p.Artist end
     if p.Album~='' then filters.album=p.Album end
-    if p.Title~='' then filters.title=p.Title end -- (named as the artist and album are; not checked against the service)
     local body={searchCategoryType='Audio',searchView='Core',query=p.SearchKeyword,sortCategory=category,sortDirection=sort=='ShortestToLongest' and 'Ascending' or 'Descending',audioSearchFilters=filters}
     if p.MaxPageSize>0 then body.maxPageSize=math.min(p.MaxPageSize,100) end
     if p.Tag~='' then body.tags={p.Tag} end

@@ -25,7 +25,7 @@
 //!   the target, for every change of Connected.
 //! - AudioPlayer: Play() with no asset still sets IsPlaying; the asset loads
 //!   (IsReady false → true, TimeLength) and plays then. At the end IsPlaying
-//!   turns false without a Changed signal, Ended fires and TimePosition goes
+//!   turns false without its GetPropertyChangedSignal, Ended fires and TimePosition goes
 //!   back to the start the next frame; Looping fires Looped per wrap.
 //!   Stop() keeps TimePosition.
 //!
@@ -1357,6 +1357,18 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             set_asset(lua, r, canon, uri_of(&v))?;
             Ok(true)
         }
+        // Studio's observed behaviour: an error says that it isn't enabled, and
+        // the parent's position still counts. (that the value is kept: estimate)
+        ("AudioEmitter" | "AudioListener", "PositionType") => {
+            let Some((canon, rbx_reflection::DataType::Enum(kind), _)) = prop_desc(class, key) else { return Ok(false) };
+            let new = lua_to_variant(key, value, VariantType::Enum, Some(kind.as_ref()), None)?;
+            let old = pe(world(lua)?.d(), r, canon, 0);
+            if !matches!(&new, Variant::Enum(e) if e.to_u32() == old) {
+                world(lua)?.output.push((Level::Error, format!("{class}.PositionType is not enabled yet.")));
+                store_prop(lua, r, canon, new)?;
+            }
+            Ok(true)
+        }
         ("AudioSearchParams", "AudioSubtype") => {
             let v = lua_to_variant(key, value, VariantType::Enum, Some("AudioSubType"), None)?;
             store_prop(lua, r, "AudioSubType", v)?;
@@ -1432,6 +1444,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
             | ("AudioPlayer", "Asset" | "AudioContent" | "IsPlaying" | "TimePosition")
             | ("Sound", "SoundId" | "AudioContent" | "MaxDistance")
             | ("AudioSearchParams", "AudioSubtype")
+            | ("AudioEmitter" | "AudioListener", "PositionType")
     ) || CLAMPS.iter().any(|(c, p, _, _)| *c == class && *p == key)
         || misc::write_acts(class, key)
 }
@@ -3039,19 +3052,19 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
     Ok(MultiValue::new())
 }
 
-/// World frame an emitter / listener / wind synthesizer is at (PositionType
-/// Parent or Instance → PositionInstance): a part, attachment, camera or model.
-/// `by_parent`: the parent's frame whatever PositionType says, as
-/// GetAudibilityFor reads it (REE audio_attenuation "instance spot next
-/// frame 0.4", "instance nil next frame 0.4").
-fn node_frame(lua: &Lua, r: Ref, by_parent: bool) -> mlua::Result<Option<Xform>> {
+/// World frame an emitter / listener / wind synthesizer is at: its parent's (a
+/// part, attachment, camera or model), or for a wind synthesizer with
+/// PositionType Instance its PositionInstance's. An emitter's and a
+/// listener's PositionType doesn't move them (`newindex`; REE
+/// audio_attenuation "instance spot next frame 0.4").
+fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     let target = {
         let w = world(lua)?;
         let d = w.d();
         if !in_dm(d, r) {
             return Ok(None);
         }
-        if !by_parent && pe(d, r, "PositionType", 0) == 1 {
+        if class_of(d, r) == "AudioWindSynthesizer" && pe(d, r, "PositionType", 0) == 1 {
             pref(d, r, "PositionInstance")
         } else {
             d.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| !p.is_none())
@@ -3113,7 +3126,7 @@ fn step_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     if let Some(f) = lua.app_data_ref::<AudioFrames>().and_then(|f| f.0.get(&r).cloned()) {
         return Ok(f);
     }
-    let f = node_frame(lua, r, true)?;
+    let f = node_frame(lua, r)?;
     if lua.app_data_ref::<AudioFrames>().is_none() {
         lua.set_app_data(AudioFrames::default());
     }
@@ -3123,8 +3136,8 @@ fn step_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     Ok(f)
 }
 
-/// GetAudibilityFor: [`gain_between`] the frames the audio step holds, the
-/// parents' whatever PositionType says (`step_frame`).
+/// GetAudibilityFor: [`gain_between`] the frames the audio step holds
+/// (`step_frame`).
 fn audibility(lua: &Lua, em: Ref, li: Ref) -> mlua::Result<f32> {
     let (Some(fe), Some(fl)) = (step_frame(lua, em)?, step_frame(lua, li)?) else {
         return Ok(0.0);
@@ -3844,15 +3857,15 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     for r in ended {
-        // IsPlaying goes false with its Changed, then Ended (REE
-        // audio_player "A.Changed IsPlaying", "A.Ended n=0").
+        // IsPlaying goes false with Changed, then Ended (REE audio_player
+        // "A.Changed IsPlaying", "A.Ended n=0"), but
+        // GetPropertyChangedSignal stays quiet: Studio's observed behaviour.
         let mut w = world(lua)?;
         if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
             i.properties.insert(ustr("IsPlaying"), Variant::Bool(false));
         }
         w.dm().mark_prop(r, ustr("IsPlaying"));
         w.fire(r, "Changed", vec![Value::String(lua.create_string("IsPlaying")?)]);
-        w.fire(r, "Changed:IsPlaying", vec![]);
         w.fire(r, "Ended", vec![]);
     }
     for r in looped {
@@ -4250,14 +4263,13 @@ fn frame_cached(ctx: &mut Ctx, r: Ref) -> mlua::Result<Option<Xform>> {
     if let Some(f) = ctx.frames.get(&r) {
         return Ok(*f);
     }
-    let f = node_frame(ctx.lua, r, false)?;
+    let f = node_frame(ctx.lua, r)?;
     ctx.frames.insert(r, f);
     Ok(f)
 }
 
 /// What a listener hears: every emitter's input, attenuated
-/// (`gain_between` where both are, PositionType and PositionInstance
-/// included) and panned to stereo around the listener. A change of
+/// (`gain_between` where both are) and panned to stereo around the listener. A change of
 /// gain or pan (the emitter or listener moved) glides across the block, as
 /// Studio's mixer settles a jump within one block instead of stepping
 /// (which clicks on every frame of a moving source).
@@ -4669,6 +4681,8 @@ mod asset_tests {
             c:Play()
             print("parented", c.IsReady, c.TimeLength, c.IsPlaying)
             local n = 0
+            c:GetPropertyChangedSignal("IsPlaying"):Connect(function() print("signal") end)
+            c.Changed:Connect(function(what) print("changed", what) end)
             c.Ended:Connect(function()
                 n += 1
                 print("ended", n, c.IsPlaying)
@@ -4680,10 +4694,10 @@ mod asset_tests {
         // (the template's own load takes a frame; the clone shares it and is
         // ready as it comes in: REE audio_player "parented: ready false",
         // "with a Sound holding it: ready true")
-        for want in ["template false 0", "clone false 0", "parented true 0.1 true", "ended 1 false"] {
+        for want in ["template false 0", "clone false 0", "parented true 0.1 true", "changed IsPlaying", "ended 1 false"] {
             assert!(out.iter().any(|l| l == want), "{want:?} not in {out:?}");
         }
-        assert!(!out.iter().any(|l| l.starts_with("ended 2")), "{out:?}");
+        assert!(!out.iter().any(|l| l.starts_with("ended 2") || l == "signal"), "{out:?}");
     }
 
     /// TECHDEV's SoundSet:Play (sword draw / sheathe / hit): Clone a loaded
