@@ -78,6 +78,7 @@ are estimates. Windows and browser decoding and browser audio output remain open
 | PositionType and PositionInstance of AudioEmitter, AudioListener and AudioWindSynthesizer | **done** for volume, direction and angle. GetAudibilityFor keeps reading the parents, as measured in Studio |
 | AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
 | Audio objects a plugin makes in Edit mode | **done**: they sound; the place's own stay silent |
+| Output device | **done**: reopened after a failed start, an unplugged device or a changed default, away from the game thread. Surround devices play every channel of AudioPlayers and stream writers; an AudioListener renders stereo |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 

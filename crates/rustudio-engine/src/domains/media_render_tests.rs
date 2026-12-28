@@ -168,6 +168,31 @@ fn a_wind_synthesizer_is_where_its_position_says() {
     assert!(high > ground * 1.8, "{high} {ground}");
 }
 
+/// A surround device gets the graph's own channels, a stereo one the fold.
+#[test]
+fn a_surround_device_plays_every_channel() {
+    let rt = client(
+        r#"
+        out = node("AudioDeviceOutput")
+        writer = node("AudioStreamWriter")
+        mixer = node("AudioChannelMixer", { Layout = Enum.AudioChannelLayout.Surround_5_1 })
+        wire(writer, mixer, "SurroundLeft")
+        wire(mixer, out)
+        b = buffer.create(256 * 4)
+        for i = 0, 255 do buffer.writef32(b, i * 4, 0.5) end
+        "#,
+    );
+    let mut levels = |channels| {
+        crate::audio::TEST_CHANNELS.set(channels);
+        run(&rt, "writer:Write({ b })");
+        let heard = listen(&rt, 1);
+        crate::audio::TEST_CHANNELS.set(None);
+        heard.iter().map(|c| c[100]).collect::<Vec<f32>>()
+    };
+    assert_eq!(levels(Some(6)), [0.0, 0.0, 0.0, 0.0, 0.5, 0.0]);
+    assert_eq!(levels(None), [0.5, 0.0]);
+}
+
 /// In Edit mode a plugin's graph sounds, and the place's own audio doesn't,
 /// not even when the plugin's wakes the graph up.
 #[test]

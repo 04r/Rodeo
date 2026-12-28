@@ -10,7 +10,7 @@ pub const RATE: u32 = 48000;
 /// bit-for-bit unchanged; hotter sums are smoothly gain-reduced instead of hard-clipping.
 pub const LIMITER_CEILING: f32 = 0.9440609;
 
-/// Transparent stereo peak limiter (instant attack, ~50 ms release).
+/// Transparent linked peak limiter (instant attack, ~50 ms release).
 #[derive(Clone, Debug, Default)]
 pub struct LimiterState {
     env: f32,
@@ -22,12 +22,23 @@ impl LimiterState {
     }
 
     #[inline]
-    pub fn process_frame(&mut self, x: [f32; 2]) -> [f32; 2] {
+    pub fn process_frame(&mut self, mut x: [f32; 2]) -> [f32; 2] {
+        self.process(&mut x);
+        x
+    }
+
+    /// One frame of any number of channels, all turned down alike.
+    #[inline]
+    pub fn process(&mut self, x: &mut [f32]) {
         // (-1.0 / (0.05 * 48000.0)).exp()
         const RELEASE: f32 = 0.9995834;
-        let l = if x[0].is_finite() { x[0] } else { 0.0 };
-        let r = if x[1].is_finite() { x[1] } else { 0.0 };
-        let peak = l.abs().max(r.abs());
+        let mut peak = 0.0f32;
+        for s in x.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+            peak = peak.max(s.abs());
+        }
         self.env = if peak > self.env {
             peak
         } else {
@@ -35,9 +46,9 @@ impl LimiterState {
         };
         if self.env > LIMITER_CEILING {
             let g = LIMITER_CEILING / self.env;
-            [(l * g).clamp(-1.0, 1.0), (r * g).clamp(-1.0, 1.0)]
-        } else {
-            [l, r]
+            for s in x {
+                *s = (*s * g).clamp(-1.0, 1.0);
+            }
         }
     }
 }

@@ -29,6 +29,10 @@ pub mod audio_dsp;
 pub mod audio_scene;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_capture;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_graph;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_output;
 pub mod avatar;
 pub mod fallback;
 pub mod float_mode;

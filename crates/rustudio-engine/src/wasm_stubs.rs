@@ -195,7 +195,11 @@ pub mod audio {
         None
     }
 
-    pub fn graph_output(_stereo: &[f32]) {}
+    pub fn graph_output(_mix: &[f32]) {}
+
+    pub fn graph_channels() -> usize {
+        2
+    }
 
     #[derive(Default)]
     pub struct Audio;

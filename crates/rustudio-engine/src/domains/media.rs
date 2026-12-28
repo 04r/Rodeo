@@ -3792,7 +3792,7 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         if device && frame_audio {
             let mut inter = vec![0.0; (n - drop) * 2];
             misc::mix_video_frames(lua, drop, &mut inter)?;
-            crate::audio::graph_output(&inter);
+            crate::audio::graph_output(&spread(&inter, crate::audio::graph_channels()));
         }
         return Ok(());
     }
@@ -3849,7 +3849,9 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
             && w.play_peer.is_none();
         (local, local_player(&w))
     };
-    // Every AudioDeviceOutput heard here, summed into one block.
+    // Every AudioDeviceOutput heard here, summed into one block as wide as
+    // the device.
+    let wide = crate::audio::graph_channels();
     let mut speakers: Option<Buf> = None;
     for (r, kind) in sinks {
         let input = in_mix(&mut ctx, r, "Input")?;
@@ -3907,7 +3909,7 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
                     // unset or the local player.
                     let player = pref(world(lua)?.d(), r, "Player");
                     if side_out && (player.is_none() || player == me) {
-                        let mut st = dsp::convert(&b, 2);
+                        let mut st = dsp::convert(&b, wide);
                         // (A stream writer's block may be shorter than the frame.)
                         for c in st.iter_mut() {
                             c.resize(n, 0.0);
@@ -3932,21 +3934,37 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         render_tests::hear(st);
     }
     if side_out && (device || speakers.is_some()) {
-        let mut inter = Vec::with_capacity((n - drop) * 2);
+        let mut inter = Vec::with_capacity((n - drop) * wide);
         if let Some(st) = speakers {
             for i in drop..n {
-                inter.push(st[0][i]);
-                inter.push(st[1][i]);
+                inter.extend(st.iter().map(|c| c[i]));
             }
         } else {
-            inter.resize((n - drop) * 2, 0.0);
+            inter.resize((n - drop) * wide, 0.0);
         }
         if device && frame_audio {
-            misc::mix_video_frames(lua, drop, &mut inter)?;
+            if wide == 2 {
+                misc::mix_video_frames(lua, drop, &mut inter)?;
+            } else {
+                let mut stereo = vec![0.0; (n - drop) * 2];
+                misc::mix_video_frames(lua, drop, &mut stereo)?;
+                for (o, s) in inter.iter_mut().zip(spread(&stereo, wide).iter()) {
+                    *o += s;
+                }
+            }
         }
         crate::audio::graph_output(&inter);
     }
     Ok(())
+}
+
+/// Interleaved stereo on the front two of `wide` channels.
+fn spread(stereo: &[f32], wide: usize) -> std::borrow::Cow<'_, [f32]> {
+    if wide == 2 {
+        return stereo.into();
+    }
+    let frames = stereo.chunks_exact(2);
+    frames.flat_map(|f| (0..wide).map(|c| f.get(c).copied().unwrap_or(0.0))).collect::<Vec<f32>>().into()
 }
 
 fn local_player(w: &World) -> Option<Ref> {
