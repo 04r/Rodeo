@@ -2321,6 +2321,9 @@ fn http_internal_start(
         Value::String(b) => Some(b.as_bytes().to_vec()),
         _ => None,
     };
+    if let Some((status, body)) = super::media::voice::chat::answer(lua, &method, &url) {
+        return Ok((Some(http::answered(status, body)), None));
+    }
     let id = http::start_internal(http::Request {
         method,
         url,
@@ -3424,7 +3427,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         "ServerRegion" if class == "DataModel" => s(lua, "")?,
         "GearGenreSetting" if class == "DataModel" => enum_val(lua, "GearGenreSetting", 0)?,
         "ClientGitHash" if class == "RunService" => s(lua, "000000")?,
-        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(0),
+        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(super::media::voice::chat::features(lua)),
         "ClientFeaturesInitialized" if class == "AvatarChatService" => Value::Boolean(true),
         "Active" if class == "VideoCaptureService" => Value::Boolean(false),
         "CameraID" if class == "VideoCaptureService" => s(lua, "")?,

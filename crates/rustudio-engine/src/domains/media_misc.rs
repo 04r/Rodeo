@@ -7,7 +7,8 @@
 //!   voice is heard (VoiceDetected false, Text "").
 //! - AudioRecorder: Studio's RecordAsync / CanRecordAsync /
 //!   GetUnrecordableInstancesAsync raise "AudioRecorder is not enabled yet".
-//! - Voice: VoiceChatInternal answers as a client with no voice session
+//! - Voice: except for CoreScripts (media_voice_chat.rs) VoiceChatInternal
+//!   answers as a client with no voice session
 //!   (GetVoiceChatAvailable -1, JoinByGroupId true, …); eligibility for
 //!   others raises Studio's error; GetChatGroupsAsync is disabled.
 //! - Video: VideoPlayer / VideoFrame load the WebM (session download),
@@ -62,7 +63,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ClearMockInput", "VideoCaptureService"),
     ("SetMockInputAsync", "VideoCaptureService"),
     ("GetAudioProcessingSettings", "VoiceChatInternal"),
+    ("GetChannelId", "VoiceChatInternal"),
+    ("GetGroupId", "VoiceChatInternal"),
+    ("GetSessionId", "VoiceChatInternal"),
     ("GetMicDevices", "VoiceChatInternal"),
+    ("IsContextVoiceEnabled", "VoiceChatInternal"),
     ("GetParticipants", "VoiceChatInternal"),
     ("GetVoiceChatApiVersion", "VoiceChatInternal"),
     ("GetVoiceChatAvailable", "VoiceChatInternal"),
@@ -78,6 +83,17 @@ pub const METHODS: &[(&str, &str)] = &[
     ("IsVoiceEnabledForUserIdAsync", "VoiceChatInternal"),
     ("IsVoiceEnabledForUserIdAsync", "VoiceChatService"),
     ("GetChatGroupsAsync", "VoiceChatService"),
+    ("getInternalChannelId", "VoiceChatService"),
+    ("getInternalGroupId", "VoiceChatService"),
+    ("getInternalPublishPause", "VoiceChatService"),
+    ("getInternalSessionId", "VoiceChatService"),
+    ("getInternalSubscribePause", "VoiceChatService"),
+    ("getInternalSubscribePauseAll", "VoiceChatService"),
+    ("getInternalVoiceChatApiVersion", "VoiceChatService"),
+    ("isInternalPublishPaused", "VoiceChatService"),
+    ("joinVoice", "VoiceChatService"),
+    ("leaveVoice", "VoiceChatService"),
+    ("rejoinVoice", "VoiceChatService"),
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
@@ -92,6 +108,9 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("Paused", "VideoFrame"),
     ("Played", "VideoFrame"),
     ("StateChanged", "VoiceChatInternal"),
+    ("ParticipantsStateChanged", "VoiceChatInternal"),
+    ("PlayerMicActivitySignalChange", "VoiceChatInternal"),
+    ("TempSetMicMutedToggleMic", "VoiceChatInternal"),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -134,7 +153,7 @@ fn misc(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, super::Media>> {
     super::media(lua)
 }
 
-fn enum_item(lua: &Lua, e: &str, name: &str) -> mlua::Result<Value> {
+pub(super) fn enum_item(lua: &Lua, e: &str, name: &str) -> mlua::Result<Value> {
     match crate::ltypes::LEnumItem::from_name(e, name) {
         Some(i) => crate::ltypes::enum_value(lua, i),
         None => Ok(Value::Nil),
@@ -209,14 +228,16 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             "The current thread cannot call '{name}' (lacking capability InternalTest)"
         ))),
         // --------------------------------------------------------- voice
+        ("VoiceChatInternal" | "VoiceChatService", _) if let Some(r) = super::voice::chat::call(lua, name, args) => r,
         ("VoiceChatInternal", "GetAudioProcessingSettings" | "GetMicDevices" | "Leave" | "SetMicDevice") => none(),
+        ("VoiceChatInternal", "GetChannelId" | "GetGroupId" | "GetSessionId") => lua.create_string("").map(|s| one(Value::String(s))),
         ("VoiceChatInternal", "GetParticipants") => lua.create_table().map(|t| one(Value::Table(t))),
         ("VoiceChatInternal", "GetVoiceChatApiVersion") => Ok(one(Value::Integer(0))),
         ("VoiceChatInternal", "GetVoiceChatAvailable") => Ok(one(Value::Integer(-1))),
         ("VoiceChatInternal", "JoinByGroupId") => Ok(one(Value::Boolean(true))),
         (
             "VoiceChatInternal",
-            "IsPublishPaused" | "IsSubscribePaused" | "JoinByGroupIdToken" | "PublishPause" | "SubscribePause"
+            "IsContextVoiceEnabled" | "IsPublishPaused" | "IsSubscribePaused" | "JoinByGroupIdToken" | "PublishPause" | "SubscribePause"
             | "SubscribePauseAll",
         ) => Ok(one(Value::Boolean(false))),
         ("VoiceChatInternal" | "VoiceChatService", "IsVoiceEnabledForUserIdAsync") => (|| {
@@ -267,6 +288,15 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             voice_enabled(lua, uid).map(|b| one(Value::Boolean(b))).map_err(rt_err)
         })(),
         ("VideoSampler", "GetSamplesAtTimesAsync") => samples(lua, this, args),
+        ("VoiceChatService", "getInternalChannelId" | "getInternalGroupId" | "getInternalSessionId") => lua.create_string("").map(|s| one(Value::String(s))),
+        ("VoiceChatService", "getInternalVoiceChatApiVersion") => Ok(one(Value::Integer(0))),
+        (
+            "VoiceChatService",
+            "getInternalPublishPause" | "getInternalSubscribePause" | "getInternalSubscribePauseAll" | "isInternalPublishPaused",
+        ) => {
+            Ok(one(Value::Boolean(false)))
+        }
+        ("VoiceChatService", "joinVoice" | "leaveVoice" | "rejoinVoice") => none(),
         ("VoiceChatService", "GetChatGroupsAsync") => Err(rt_err("VoiceChatService:GetChatGroupsAsync is disabled.")),
         _ => return None,
     };
@@ -301,7 +331,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 variant_to_lua(lua, &Variant::Content(c), None)?
             })
         }
+        ("VoiceChatService", "UseNewAudioApi") => Some(Value::Boolean(super::voice::is_made_of_instances(world(lua)?.d()))),
         ("VoiceChatInternal", "VoiceChatState") => {
+            if let Some(state) = super::voice::chat::state(lua) {
+                return state.map(Some);
+            }
             return Err(rt_err("VoiceChatInternal API security check failed"))
         }
         ("VideoPlayer" | "VideoFrame", "IsLoaded" | "IsPlaying" | "Playing" | "Resolution" | "TimeLength" | "TimePosition") => {
@@ -694,14 +728,14 @@ fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
     (vol, vol)
 }
 
-/// Add what plays outside the graph, the default voice and the standalone
-/// tracks, directly to the device block after graph routing.
+/// Add what plays outside the graph, the default voice and (unless
+/// `voices_only`) the standalone tracks, directly to the device block after graph routing.
 /// Opus and the mixer both run at 48 kHz. No decoder, resampler, or temporary
 /// per-video buffer is needed here, even across an in-block loop boundary.
-pub fn mix_video_frames(lua: &Lua, drop: usize, stereo: &mut [f32]) -> mlua::Result<()> {
-    super::voice::mix_default(lua, drop, stereo)?;
+pub fn mix_video_frames(lua: &Lua, drop: usize, stereo: &mut [f32], voices_only: bool) -> mlua::Result<()> {
+    super::voice::mix_default(lua, drop, stereo, voices_only)?;
     let w = world(lua)?;
-    if w.side != Side::Client && w.has_peer {
+    if voices_only || w.side != Side::Client && w.has_peer {
         return Ok(());
     }
     let d = w.d();
@@ -882,7 +916,7 @@ mod tests {
 
     fn block(lua: &Lua, n: usize) -> Vec<f32> {
         let mut samples = vec![0.0; n * 2];
-        mix_video_frames(lua, 0, &mut samples).unwrap();
+        mix_video_frames(lua, 0, &mut samples, false).unwrap();
         samples
     }
 
@@ -931,7 +965,7 @@ mod tests {
         frame(lua, "v", vec![vec![0.25; 4]]);
         frame(lua, "other", vec![vec![0.5; 4]]);
         let mut mixed = [0.125; 2];
-        mix_video_frames(lua, 0, &mut mixed).unwrap();
+        mix_video_frames(lua, 0, &mut mixed, false).unwrap();
         assert_eq!(mixed, [0.875; 2]);
         lua.load(r#"
             other.Parent = nil

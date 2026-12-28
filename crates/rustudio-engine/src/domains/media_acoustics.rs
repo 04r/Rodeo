@@ -53,7 +53,8 @@ struct Pair {
     detour: Option<usize>,
     goal: Path,
     now: Path,
-    low: f32,
+    /// The lowpass's memory, and that of the voices rendered alone.
+    low: [f32; 2],
 }
 
 /// Where a ray from the listener ends on a wall.
@@ -77,6 +78,8 @@ struct Room {
     decay: f32,
     wet: f32,
     fx: dsp::Reverb,
+    /// The same room for the voices rendered alone.
+    voices_fx: Option<dsp::Reverb>,
 }
 
 #[derive(Default)]
@@ -103,25 +106,27 @@ impl Acoustics {
 
     /// The path's lowpass over a block, from the pitch it ended the last
     /// one at.
-    pub fn muffle(&mut self, em: Ref, li: Ref, block: &mut [f32]) {
+    pub fn muffle(&mut self, em: Ref, li: Ref, voices_only: bool, block: &mut [f32]) {
         let Some(p) = self.pairs.get_mut(&(em, li)) else { return };
         let k = if p.now.hz >= OPEN_HZ { 1.0 } else { 1.0 - (-std::f32::consts::TAU * p.now.hz / dsp::RATE).exp() };
+        let low = &mut p.low[voices_only as usize];
         for s in block {
-            p.low += k * (*s - p.low);
-            *s = p.low;
+            *low += k * (*s - *low);
+            *s = *low;
         }
     }
 
     /// The reverb of `li`'s surroundings for what its emitters `sent` (none
     /// now: what still rings), added to `out`.
-    pub fn echo(&mut self, li: Ref, sent: Option<Vec<f32>>, out: &mut Option<Buf>, n: usize) {
+    pub fn echo(&mut self, li: Ref, voices_only: bool, sent: Option<Vec<f32>>, out: &mut Option<Buf>, n: usize) {
         let Some(room) = self.rooms.get_mut(&li) else { return };
-        if sent.is_none() && !room.fx.is_ringing() {
+        let fx = if voices_only { room.voices_fx.get_or_insert_with(dsp::Reverb::tail_only) } else { &mut room.fx };
+        if sent.is_none() && !fx.is_ringing() {
             return;
         }
         let mono = sent.unwrap_or_else(|| vec![0.0; n]);
         let mut wet = vec![mono.clone(), mono];
-        room.fx.process(&RoomParams { decay: room.decay }, &mut wet);
+        fx.process(&RoomParams { decay: room.decay }, &mut wet);
         let out = out.get_or_insert_with(|| dsp::silence(2, n));
         for (o, w) in out.iter_mut().zip(&wet) {
             for (o, w) in o.iter_mut().zip(w) {
@@ -334,7 +339,7 @@ fn trace(lua: &Lua, a: &mut Acoustics, wanted: &[Wanted]) -> mlua::Result<()> {
             detour: None,
             goal: open,
             now: open,
-            low: 0.0,
+            low: [0.0; 2],
         });
         if rays.left < PAIR_RAYS {
             // (heard as in the open until its turn comes)
@@ -446,6 +451,7 @@ impl Room {
             decay: mech::ACOUSTIC_ROOM_DECAY[0],
             wet: 0.0,
             fx: dsp::Reverb::tail_only(),
+            voices_fx: None,
         }
     }
 

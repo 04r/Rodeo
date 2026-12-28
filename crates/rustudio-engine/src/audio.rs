@@ -19,7 +19,7 @@
 #![allow(dead_code)] // parts of the API are not wired into the app yet
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::audio_graph::{graph_channels, graph_demand, graph_output};
+pub use crate::audio_graph::{graph_channels, GraphFeed};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use crate::audio_graph::TEST_CHANNELS;
 use crate::audio_dsp::{self as dsp, Control, MasterOut, Process, Resample, Settings};
@@ -2741,7 +2741,7 @@ pub(crate) fn graph_peak(peak: f64, frame: f64) -> f64 {
     (peak * 0.98).max(frame.min(1.0))
 }
 
-/// [`graph_demand`]'s arithmetic: `queued` frames waiting, `starved` frames
+/// [`GraphFeed::demand`]'s arithmetic: `queued` frames waiting, `starved` frames
 /// the device played from an empty queue, `frame` seconds since the last
 /// call, `peak` the recent peak frame time ([`graph_peak`]).
 pub(crate) fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -> (usize, usize) {

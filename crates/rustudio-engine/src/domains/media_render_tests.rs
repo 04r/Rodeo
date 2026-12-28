@@ -61,7 +61,7 @@ fn run(rt: &Runtime, code: &str) {
 }
 
 /// What `frames` steps play.
-fn listen(rt: &Runtime, frames: usize) -> Buf {
+pub(super) fn listen(rt: &Runtime, frames: usize) -> Buf {
     HEARD.take();
     for _ in 0..frames {
         rt.step(DT);
@@ -149,7 +149,7 @@ fn echoes_of_a_short_sound_play_out() {
     listen(&rt, 60);
     assert!(listen(&rt, 1).is_empty(), "the tail has ended");
     let m = media(&rt.lua).unwrap();
-    assert!(m.fx_tail.is_empty() && m.fx.is_empty(), "an idle echo keeps no delay line");
+    assert!(m.carried[0].fx_tail.is_empty() && m.carried[0].fx.is_empty(), "an idle echo keeps no delay line");
 }
 
 /// AudioWindSynthesizer keeps its properties but makes no sound and says

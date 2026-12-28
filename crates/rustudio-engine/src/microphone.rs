@@ -88,6 +88,8 @@ pub struct Status {
     pub is_asking: bool,
     /// The game uses it, or would if it weren't muted.
     pub is_wanted: bool,
+    /// The game shows a button that says whether it is on, and mutes it.
+    pub has_button: bool,
     pub is_open: bool,
     pub is_muted: bool,
     /// Why it isn't open although it may be.
@@ -109,7 +111,13 @@ struct State {
     session: u64,
     last_user: u64,
     claim: Option<Claim>,
+    /// The Player.UserId of the client that claimed it last.
+    speaker: Option<i64>,
     is_muted: bool,
+    /// The session that `start_muted` was for.
+    muted_session: Option<u64>,
+    /// The client that shows a microphone button of its own, and when it did.
+    has_button: Option<(u64, Instant)>,
     capture: Option<Capture>,
 }
 
@@ -195,6 +203,7 @@ impl Microphone {
         let mut s = lock(&self.state);
         s.session += 1;
         s.claim = None;
+        s.speaker = None;
         self.settle(&mut s);
     }
 
@@ -211,9 +220,14 @@ impl Microphone {
         let is_wanted = s.is_armed && s.claim.is_some();
         let permission = (self.permission)();
         let capture = s.capture.as_ref().map(|c| &c.shared);
+        let user = s.claim.as_ref().map(|c| c.user);
         Status {
-            is_asking: is_wanted && permission == Permission::Ask,
-            is_wanted: is_wanted && permission == Permission::Allowed,
+            is_asking: is_wanted && permission == Permission::Ask && !s.is_muted,
+            // (muted before it was ever asked for: unmuting asks)
+            is_wanted: is_wanted && (permission == Permission::Allowed || permission == Permission::Ask && s.is_muted),
+            has_button: s.has_button.is_some_and(|(by, at)| {
+                Some(by) == user && at.elapsed().as_secs_f64() < mech::MICROPHONE_LEASE_S
+            }),
             is_open: capture.is_some_and(|c| c.is_open.load(Ordering::Acquire)),
             is_muted: s.is_muted,
             problem: capture.and_then(|c| lock(&c.problem).clone()),
@@ -338,14 +352,21 @@ pub struct User {
 }
 
 impl User {
-    /// Asks for the microphone for now: again every frame. `is_sending`: as
-    /// packets for other players too.
-    pub fn claim(&self, is_sending: bool) {
+    /// Asks for the microphone for `speaker` (a Player.UserId) for now: again
+    /// every frame. `is_sending`: as packets for other players too.
+    pub fn claim(&self, speaker: i64, is_sending: bool) {
         let mut s = lock(&self.microphone.state);
         if s.session == self.session {
+            s.speaker = Some(speaker);
             s.claim = Some(Claim { user: self.id, at: Instant::now(), is_sending });
             self.microphone.settle(&mut s);
         }
+    }
+
+    /// Who speaks into this computer's microphone, or did last: a
+    /// Player.UserId.
+    pub fn speaker(&self) -> Option<i64> {
+        lock(&self.microphone.state).speaker
     }
 
     /// Doesn't need it: closed at once.
@@ -353,6 +374,53 @@ impl User {
         let mut s = lock(&self.microphone.state);
         if s.claim.take_if(|c| c.user == self.id).is_some() {
             self.microphone.settle(&mut s);
+        }
+    }
+
+    /// Whether nobody may be recorded or asked: there is no person, they
+    /// refused, or a program controls rustudio.
+    pub fn is_refused(&self) -> bool {
+        !self.is_armed() || (self.microphone.permission)() == Permission::Denied
+    }
+
+    /// Whether a person drives this window.
+    pub fn is_armed(&self) -> bool {
+        lock(&self.microphone.state).is_armed
+    }
+
+    /// Whether this client has the microphone, and nothing keeps it from
+    /// being on: it is, or opens now.
+    pub fn is_live(&self) -> bool {
+        let s = lock(&self.microphone.state);
+        let is_mine = s.claim.as_ref().is_some_and(|c| c.user == self.id);
+        let has_problem = s.capture.as_ref().is_some_and(|c| lock(&c.shared.problem).is_some());
+        s.is_armed && is_mine && !s.is_muted && !has_problem && (self.microphone.permission)() == Permission::Allowed
+    }
+
+    pub fn set_muted(&self, on: bool) {
+        if lock(&self.microphone.state).session == self.session {
+            self.microphone.set_muted(on);
+        }
+    }
+
+    /// Mutes it for the start of this session, once: not again when another
+    /// client joins.
+    pub fn start_muted(&self) {
+        let is_first = {
+            let mut s = lock(&self.microphone.state);
+            s.session == self.session && s.muted_session.replace(self.session) != Some(self.session)
+        };
+        if is_first {
+            self.microphone.set_muted(true);
+        }
+    }
+
+    /// The game of this client shows a microphone button: again while it does.
+    /// Only that of the client that has the microphone counts.
+    pub fn show_button(&self) {
+        let mut s = lock(&self.microphone.state);
+        if s.claim.as_ref().is_some_and(|c| c.user == self.id) {
+            s.has_button = Some((self.id, Instant::now()));
         }
     }
 
@@ -538,7 +606,7 @@ mod tests {
             }
             let user = mic.user();
             for _ in 0..20 {
-                user.claim(true);
+                user.claim(1, true);
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(fake.opened.load(Ordering::SeqCst), 0, "armed {is_armed}, {permission:?}");
@@ -556,11 +624,11 @@ mod tests {
             ("mute", |m, _, _| m.set_muted(true)),
             ("stop", |m, _, u| {
                 m.end_session();
-                u.claim(true);
+                u.claim(1, true);
             }),
             ("denied", |_, f, u| {
                 *lock(&f.permission) = Some(Permission::Denied);
-                u.claim(true);
+                u.claim(1, true);
             }),
             // (its game hangs)
             ("lease", |_, _, _| {}),
@@ -571,7 +639,7 @@ mod tests {
             let user = mic.user();
             let (mut samples, mut packets) = (0, Vec::new());
             wait("sound", || {
-                user.claim(true);
+                user.claim(1, true);
                 samples += user.read(480).map_or(0, |b| b.len());
                 packets.extend(user.take_packets());
                 samples > 2000 && packets.len() > 3
@@ -592,7 +660,7 @@ mod tests {
         let user = mic.user();
         let open = |is_open: bool| {
             wait("open", || {
-                user.claim(false);
+                user.claim(1, false);
                 user.is_open() == is_open
             })
         };
@@ -611,13 +679,13 @@ mod tests {
         mic.arm();
         let (a, b) = (mic.user(), mic.user());
         wait("a", || {
-            a.claim(true);
+            a.claim(1, true);
             a.is_open()
         });
         // The focus moves.
         a.release();
         wait("b", || {
-            b.claim(true);
+            b.claim(1, true);
             b.is_open()
         });
         assert!(!a.is_open() && a.take_packets().is_empty());
@@ -626,7 +694,7 @@ mod tests {
     #[test]
     fn this_computers_microphone_stays_shut_in_tests() {
         let user = shared().user();
-        user.claim(true);
+        user.claim(1, true);
         assert_eq!(shared().status(), Status::default());
         assert!(!user.is_open());
     }

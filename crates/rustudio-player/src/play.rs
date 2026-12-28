@@ -3115,6 +3115,11 @@ impl Game {
                         .insert(rrs, InstanceBuilder::new("RemoteFunction").with_name(rf_name));
                 }
             }
+            // The CoreScripts tell the server through this one that the player
+            // unmuted. (The server learns it from the microphone itself.)
+            if server_doc.find_child(rrs, "SetUserActive").is_none() {
+                server_doc.dom.insert(rrs, InstanceBuilder::new("RemoteEvent").with_name("SetUserActive"));
+            }
         }
         let client_ids: Vec<u64> = if multi_client {
             (0..client_count).map(|i| (i + 1) as u64).collect()

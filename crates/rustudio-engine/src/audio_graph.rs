@@ -1,9 +1,10 @@
-//! The output device of the Audio* graph (AudioDeviceOutput): a queue the
-//! game fills once a frame and the device drains on its own clock.
+//! The output device of the Audio* graph (AudioDeviceOutput): queues the
+//! sessions fill once a frame and the device drains on its own clock.
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use rodio::{ChannelCount, SampleRate, Source};
+use rustudio_core::mech;
 use rustudio_core::time::{Duration, Instant};
 
 use crate::audio::{graph_fill, graph_peak, out_gain, GRAPH_LATENCY_MAX};
@@ -19,25 +20,41 @@ use crate::audio_output;
 /// Muted / master volume apply as for Sounds.
 ///
 /// The graph runs on the device's clock, as Studio's mixer thread does: each
-/// game frame asks [`graph_demand`] how much to render (the queue is kept
+/// game frame asks [`GraphFeed::demand`] how much to render (the queue is kept
 /// [`crate::audio::GRAPH_LATENCY`] ahead of the device), so slow or uneven frames neither
 /// starve the device (dropouts and clicks every period) nor slow the sound
 /// down. Time the device played as silence while the game stalled is
 /// rendered and dropped, so a sound resumes where Studio's would be.
 struct GraphDevice {
+    /// The device plays their sum.
+    feeds: Mutex<Vec<Arc<Feed>>>,
+    /// True once the output device (or capture thread) is actively draining them.
+    ready: AtomicBool,
+    /// Channels in a frame of a queue: the device's when it has a layout of
+    /// the graph's, else 2.
+    channels: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Feed {
     q: Mutex<std::collections::VecDeque<f32>>,
-    /// Frames the device took from an empty queue since the last demand.
+    /// Frames the device took from the empty queue since the last demand.
     starved: AtomicU64,
     /// The game has fed the queue since it opened (startup silence isn't a stall).
     fed: AtomicBool,
-    /// True once the output device (or capture thread) is actively draining `q`.
-    ready: AtomicBool,
-    /// Channels in a frame of `q`: the device's when it has a layout of the
-    /// graph's, else 2.
-    channels: AtomicUsize,
     /// (last demand, recent peak frame time).
     last: Mutex<(Option<Instant>, f64)>,
+    /// It has nothing but the voice spoken on this computer, as a client
+    /// without the focus hears it.
+    is_own_voice: AtomicBool,
 }
+
+/// One session's way to the device. Several can play at once: the clients of
+/// a test with several players. Of those that have only the voice spoken on
+/// this computer, the loudest plays: all have the same voice, each a little
+/// later than the other, and together it would be hollow and too loud.
+#[derive(Default)]
+pub struct GraphFeed(Option<Arc<Feed>>);
 
 fn graph_device() -> Option<&'static Arc<GraphDevice>> {
     static DEV: OnceLock<Option<Arc<GraphDevice>>> = OnceLock::new();
@@ -49,12 +66,9 @@ fn graph_device() -> Option<&'static Arc<GraphDevice>> {
             return None;
         }
         let dev = Arc::new(GraphDevice {
-            q: Mutex::new(std::collections::VecDeque::new()),
-            starved: AtomicU64::new(0),
-            fed: AtomicBool::new(false),
+            feeds: Mutex::default(),
             ready: AtomicBool::new(false),
             channels: AtomicUsize::new(2),
-            last: Mutex::new((None, 0.0)),
         });
         let ok = match capture {
             Some(path) => {
@@ -101,7 +115,7 @@ fn graph_device() -> Option<&'static Arc<GraphDevice>> {
     .as_ref()
 }
 
-/// How many channels a frame of [`graph_output`] has: Left, Right and so on in
+/// How many channels a frame of [`GraphFeed::output`] has: Left, Right and so on in
 /// the order of the AudioChannelLayout with that many.
 pub fn graph_channels() -> usize {
     #[cfg(test)]
@@ -137,66 +151,83 @@ fn device_order(n: usize) -> Option<&'static [usize]> {
     })
 }
 
-/// How many frames the graph renders this game frame for the device:
-/// `(drop, keep)`: render `drop + keep` frames, discard the first `drop`
-/// (the device already played that time as silence during a stall) and queue
-/// the rest. `None` without a device: the caller renders by game time.
-pub fn graph_demand() -> Option<(usize, usize)> {
-    let dev = graph_device()?;
-    if !dev.ready.load(Ordering::Acquire) {
-        return None;
+impl GraphFeed {
+    fn open(&mut self, dev: &GraphDevice) -> &Feed {
+        self.0.get_or_insert_with(|| {
+            let feed = Arc::<Feed>::default();
+            if let Ok(mut feeds) = dev.feeds.lock() {
+                feeds.push(feed.clone());
+            }
+            feed
+        })
     }
-    let now = Instant::now();
-    let (frame, peak) = {
-        let mut last = dev.last.lock().ok()?;
-        let f = last.0.map_or(0.0, |l| now.duration_since(l).as_secs_f64());
-        last.1 = graph_peak(last.1, f);
-        last.0 = Some(now);
-        (f, last.1)
-    };
-    let queued = dev.q.lock().ok()?.len() / dev.channels.load(Ordering::Relaxed);
-    let starved = dev.starved.swap(0, Ordering::Relaxed) as usize;
-    let fill = graph_fill(queued, starved, dev.fed.load(Ordering::Relaxed), frame, peak);
-    if fill.0 > 0 && std::env::var_os("RUSTUDIO_GRAPH_CAPTURE").is_some() {
-        // Parity captures: say where a gap comes from (a game-thread stall).
-        eprintln!(
-            "graph audio: the game stalled {:.0} ms; {:.1} ms the device played as silence were dropped",
-            frame * 1000.0,
-            fill.0 as f64 / dsp::RATE as f64 * 1000.0
-        );
-    }
-    Some(fill)
-}
 
-/// Queues interleaved frames of [`graph_channels`] for the device (see
-/// [`graph_demand`]).
-pub fn graph_output(frames: &[f32]) {
-    let Some(dev) = graph_device() else { return };
-    if !dev.ready.load(Ordering::Acquire) {
-        return;
+    /// How many frames the graph renders this game frame for the device:
+    /// `(drop, keep)`: render `drop + keep` frames, discard the first `drop`
+    /// (the device already played that time as silence during a stall) and queue
+    /// the rest. `None` without a device: the caller renders by game time.
+    pub fn demand(&mut self) -> Option<(usize, usize)> {
+        let dev = graph_device()?;
+        if !dev.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let feed = self.open(dev);
+        let now = Instant::now();
+        let (frame, peak) = {
+            let mut last = feed.last.lock().ok()?;
+            let f = last.0.map_or(0.0, |l| now.duration_since(l).as_secs_f64());
+            last.1 = graph_peak(last.1, f);
+            last.0 = Some(now);
+            (f, last.1)
+        };
+        let queued = feed.q.lock().ok()?.len() / dev.channels.load(Ordering::Relaxed);
+        let starved = feed.starved.swap(0, Ordering::Relaxed) as usize;
+        let fill = graph_fill(queued, starved, feed.fed.load(Ordering::Relaxed), frame, peak);
+        if fill.0 > 0 && std::env::var_os("RUSTUDIO_GRAPH_CAPTURE").is_some() {
+            // Parity captures: say where a gap comes from (a game-thread stall).
+            eprintln!(
+                "graph audio: the game stalled {:.0} ms; {:.1} ms the device played as silence were dropped",
+                frame * 1000.0,
+                fill.0 as f64 / dsp::RATE as f64 * 1000.0
+            );
+        }
+        Some(fill)
     }
-    let channels = dev.channels.load(Ordering::Relaxed);
-    if frames.len() % channels != 0 {
-        // (rendered for a device that has just been changed)
-        return;
-    }
-    dev.fed.store(true, Ordering::Relaxed);
-    if let Ok(mut q) = dev.q.lock() {
-        q.extend(frames.iter().copied());
-        // A stalled device must not grow it without bound.
-        let max = (GRAPH_LATENCY_MAX * 2.0 * dsp::RATE as f64) as usize * channels;
-        let extra = q.len().saturating_sub(max);
-        if extra > 0 {
-            q.drain(..extra);
+
+    /// Queues interleaved frames of [`graph_channels`] for the device (see
+    /// [`GraphFeed::demand`]). `is_own_voice`: they are only the voice spoken
+    /// on this computer.
+    pub fn output(&mut self, frames: &[f32], is_own_voice: bool) {
+        let Some(dev) = graph_device() else { return };
+        if !dev.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let channels = dev.channels.load(Ordering::Relaxed);
+        if frames.len() % channels != 0 {
+            // (rendered for a device that has just been changed)
+            return;
+        }
+        let feed = self.open(dev);
+        feed.fed.store(true, Ordering::Relaxed);
+        feed.is_own_voice.store(is_own_voice, Ordering::Relaxed);
+        if let Ok(mut q) = feed.q.lock() {
+            q.extend(frames.iter().copied());
+            // A stalled device must not grow it without bound.
+            let max = (GRAPH_LATENCY_MAX * 2.0 * dsp::RATE as f64) as usize * channels;
+            let extra = q.len().saturating_sub(max);
+            if extra > 0 {
+                q.drain(..extra);
+            }
         }
     }
 }
 
 struct GraphSource {
     dev: Arc<GraphDevice>,
-    /// Samples taken from the queue in one lock (the device pulls per sample).
+    /// Samples taken from the queues in one lock (the device pulls per sample).
     buf: Vec<f32>,
     at: usize,
+    loudest: Loudest,
     limit: bool,
     limiter: LimiterState,
     frames: u32,
@@ -214,10 +245,88 @@ impl GraphDevice {
     /// which starts with what is rendered then.
     fn close(&self) {
         self.ready.store(false, Ordering::Release);
-        self.fed.store(false, Ordering::Relaxed);
-        self.starved.store(0, Ordering::Relaxed);
-        if let Ok(mut q) = self.q.lock() {
-            q.clear();
+        for feed in self.feeds.lock().iter().flat_map(|f| f.iter()) {
+            feed.fed.store(false, Ordering::Relaxed);
+            feed.starved.store(0, Ordering::Relaxed);
+            if let Ok(mut q) = feed.q.lock() {
+                q.clear();
+            }
+        }
+    }
+
+    /// The next frames of all queues (one of the voices': `loudest`) summed
+    /// into `out`, at most `most`: a frame of silence when all are empty.
+    fn take(&self, most: usize, ch: usize, loudest: &mut Loudest, out: &mut Vec<f32>) {
+        let queued = |f: &Feed| f.q.lock().map_or(0, |q| q.len() / ch);
+        let mut feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
+        let frames = feeds.iter().map(|f| queued(f)).max().unwrap_or(0).clamp(1, most);
+        out.clear();
+        out.resize(frames * ch, 0.0);
+        for feed in feeds.iter() {
+            let Ok(mut q) = feed.q.lock() else { continue };
+            let has = (q.len() / ch).min(frames);
+            let block = q.drain(..has * ch);
+            if feed.is_own_voice.load(Ordering::Relaxed) {
+                loudest.hear(Arc::as_ptr(feed) as usize, block);
+            } else {
+                for (o, s) in out.iter_mut().zip(block) {
+                    *o += s;
+                }
+            }
+            feed.starved.fetch_add((frames - has) as u64, Ordering::Relaxed);
+        }
+        loudest.play(out, ch);
+        // (a session that ended still plays what it had queued)
+        feeds.retain(|f| Arc::strong_count(f) > 1 || queued(f) > 0);
+    }
+}
+
+/// Chooses which of the feeds with the same voice plays.
+#[derive(Default)]
+struct Loudest {
+    feeds: Vec<Heard>,
+    /// The `Heard::id` that plays.
+    now: usize,
+}
+
+struct Heard {
+    id: usize,
+    /// Its peak, falling slowly.
+    level: f32,
+    block: Vec<f32>,
+    is_gone: bool,
+}
+
+impl Loudest {
+    /// This block of feed `id`.
+    fn hear(&mut self, id: usize, block: impl Iterator<Item = f32>) {
+        let at = self.feeds.iter().position(|h| h.id == id).unwrap_or_else(|| {
+            self.feeds.push(Heard { id, level: 0.0, block: Vec::new(), is_gone: false });
+            self.feeds.len() - 1
+        });
+        let h = &mut self.feeds[at];
+        h.block.extend(block);
+        h.level = h.block.iter().fold(h.level * mech::VOICE_LOUDEST_FALL, |m, s| m.max(s.abs()));
+        h.is_gone = false;
+    }
+
+    /// Adds the one that plays to `out`, gliding from the one before.
+    fn play(&mut self, out: &mut [f32], ch: usize) {
+        let level = |id| self.feeds.iter().find(|h| h.id == id && !h.is_gone).map_or(0.0, |h| h.level);
+        let best = self.feeds.iter().filter(|h| !h.is_gone).max_by(|a, b| a.level.total_cmp(&b.level));
+        let next = best.filter(|h| h.level > level(self.now) * mech::VOICE_LOUDEST_BY).map_or(self.now, |h| h.id);
+        let frames = (out.len() / ch).max(1) as f32;
+        for h in self.feeds.iter().filter(|h| h.id == next || h.id == self.now) {
+            for (i, (o, s)) in out.iter_mut().zip(&h.block).enumerate() {
+                let k = (i / ch + 1) as f32 / frames;
+                *o += s * if next == self.now { 1.0 } else if h.id == next { k } else { 1.0 - k };
+            }
+        }
+        self.now = next;
+        self.feeds.retain(|h| !h.is_gone);
+        for h in &mut self.feeds {
+            h.block.clear();
+            h.is_gone = true;
         }
     }
 }
@@ -231,6 +340,7 @@ impl GraphSource {
             given: channels,
             buf: Vec::new(),
             at: 0,
+            loudest: Loudest::default(),
             limit,
             limiter: LimiterState::new(),
             frames: 0,
@@ -247,17 +357,8 @@ impl GraphSource {
     fn next_raw_frame(&mut self) {
         let ch = self.frame.len();
         if self.at + ch > self.buf.len() {
-            self.buf.clear();
             self.at = 0;
-            if let Ok(mut q) = self.dev.q.lock() {
-                let n = (q.len() / ch).min(128) * ch;
-                self.buf.extend(q.drain(..n));
-            }
-            if self.buf.is_empty() {
-                // Starved: a frame of silence.
-                self.dev.starved.fetch_add(1, Ordering::Relaxed);
-                self.buf.resize(ch, 0.0);
-            }
+            self.dev.take(128, ch, &mut self.loudest, &mut self.buf);
         }
         let from = &self.buf[self.at..self.at + ch];
         match device_order(ch) {
@@ -334,13 +435,14 @@ mod tests {
     #[test]
     fn graph_source_gives_each_speaker_its_channel() {
         for channels in [2usize, 6] {
-            let dev = Arc::new(GraphDevice {
+            let feed = Arc::new(Feed {
                 q: Mutex::new((0..channels * 300).map(|i| (i % channels) as f32 / 10.0).collect()),
-                starved: AtomicU64::new(0),
-                fed: AtomicBool::new(true),
+                ..Default::default()
+            });
+            let dev = Arc::new(GraphDevice {
+                feeds: Mutex::new(vec![feed.clone()]),
                 ready: AtomicBool::new(true),
                 channels: AtomicUsize::new(channels),
-                last: Mutex::new((None, 0.0)),
             });
             let src = GraphSource::new(dev.clone(), true);
             assert_eq!(src.channels().get() as usize, channels);
@@ -349,7 +451,46 @@ mod tests {
             let want: Vec<f32> = order.iter().map(|&i| i as f32 / 10.0).collect();
             assert!(got[..channels * 300].chunks(channels).all(|f| f == want), "{channels}: {:?}", &got[..channels]);
             assert!(got[channels * 300..].iter().all(|s| *s == 0.0));
-            assert_eq!(dev.starved.load(Ordering::Relaxed), 1);
+            assert_eq!(feed.starved.load(Ordering::Relaxed), 1);
         }
+    }
+
+    /// The clients of one test play at the same time, each as far as it has
+    /// something queued, and an ended one plays its rest.
+    #[test]
+    fn sessions_play_at_the_same_time() {
+        let feed = |level: f32, frames: usize| Arc::new(Feed { q: Mutex::new(vec![level; frames * 2].into()), ..Default::default() });
+        let (long, short) = (feed(0.25, 200), feed(0.5, 100));
+        let dev = Arc::new(GraphDevice {
+            feeds: Mutex::new(vec![long.clone(), short.clone(), feed(0.125, 10)]),
+            ready: AtomicBool::new(true),
+            channels: AtomicUsize::new(2),
+        });
+        let got: Vec<f32> = GraphSource::new(dev.clone(), false).step_by(2).take(200).collect();
+        assert!(got[..10].iter().all(|s| *s == 0.875), "{:?}", &got[..10]);
+        assert!(got[10..100].iter().all(|s| *s == 0.75) && got[100..].iter().all(|s| *s == 0.25));
+        let starved = |f: &Feed| f.starved.load(Ordering::Relaxed);
+        assert_eq!((starved(&long), starved(&short)), (0, 100));
+        assert_eq!(dev.feeds.lock().unwrap().len(), 2);
+    }
+
+    /// Two clients without the focus that hear the same voice don't add up:
+    /// the louder one plays, without a click when that changes.
+    #[test]
+    fn the_same_voice_plays_once() {
+        let tone = |i: usize| (i as f32 * 0.02).sin();
+        let feed = |gain: fn(usize) -> f32, is_own_voice: bool| {
+            let q = (0..14400).flat_map(|i| [tone(i) * gain(i); 2]).collect();
+            Arc::new(Feed { q: Mutex::new(q), is_own_voice: is_own_voice.into(), ..Default::default() })
+        };
+        // The first is louder until its player walks away.
+        let feeds = vec![feed(|i| if i < 4800 { 0.4 } else { 0.05 }, true), feed(|_| 0.2, true), feed(|_| 0.0, false)];
+        let dev = Arc::new(GraphDevice { feeds: Mutex::new(feeds), ready: AtomicBool::new(true), channels: AtomicUsize::new(2) });
+        let got: Vec<f32> = GraphSource::new(dev, false).step_by(2).take(14400).collect();
+        let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((peak(&got[..4800]) - 0.4).abs() < 0.01, "{}", peak(&got[..4800]));
+        assert!((peak(&got[12000..]) - 0.2).abs() < 0.01, "{}", peak(&got[12000..]));
+        let step = got.windows(2).enumerate().filter(|(i, _)| *i != 4799).map(|(_, w)| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.02, "a click of {step}");
     }
 }

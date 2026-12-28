@@ -123,29 +123,35 @@ thread_local! {
     });
 }
 
-/// How many frames the Audio* graph renders this game frame, as on desktop:
-/// `(drop, keep)`, or `None` while there is no audio (it runs on game time).
-pub fn graph_demand() -> Option<(usize, usize)> {
-    GRAPH.with_borrow_mut(|g| {
-        let demand = g.stream.demand().0;
-        g.running = demand.is_some();
-        demand.map(|d| (d.drop, d.keep))
-    })
-}
-
-/// Channels in a frame of [`graph_output`]'s samples.
+/// Channels in a frame of [`GraphFeed::output`]'s samples.
 pub fn graph_channels() -> usize {
     2
 }
 
-/// Queues the graph's interleaved 48 kHz stereo (see [`graph_demand`]).
-pub fn graph_output(stereo: &[f32]) {
-    GRAPH.with_borrow_mut(|g| {
-        if g.running {
-            let out = stereo.chunks_exact(2).flat_map(|f| g.master.process([f[0], f[1]])).collect();
-            g.stream.push(out);
-        }
-    });
+/// A session's way to the device. (The page has one stream for all.)
+#[derive(Default)]
+pub struct GraphFeed;
+
+impl GraphFeed {
+    /// How many frames the Audio* graph renders this game frame, as on desktop:
+    /// `(drop, keep)`, or `None` while there is no audio (it runs on game time).
+    pub fn demand(&mut self) -> Option<(usize, usize)> {
+        GRAPH.with_borrow_mut(|g| {
+            let demand = g.stream.demand().0;
+            g.running = demand.is_some();
+            demand.map(|d| (d.drop, d.keep))
+        })
+    }
+
+    /// Queues the graph's interleaved 48 kHz stereo (see [`GraphFeed::demand`]).
+    pub fn output(&mut self, stereo: &[f32], _is_own_voice: bool) {
+        GRAPH.with_borrow_mut(|g| {
+            if g.running {
+                let out = stereo.chunks_exact(2).flat_map(|f| g.master.process([f[0], f[1]])).collect();
+                g.stream.push(out);
+            }
+        });
+    }
 }
 
 // ------------------------------------------------------------------- Sounds

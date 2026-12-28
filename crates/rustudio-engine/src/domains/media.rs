@@ -6,7 +6,7 @@
 //! process it (media_dsp.rs), AudioEmitters are heard by AudioListeners
 //! through their distance / angle curves and panning, AudioAnalyzers measure
 //! what reaches them (RmsLevel, PeakLevel, GetSpectrum) and
-//! AudioDeviceOutput plays it (audio::graph_output; silent under
+//! AudioDeviceOutput plays it (audio::GraphFeed; silent under
 //! RUSTUDIO_NO_AUDIO). The graph renders once per frame at 48 kHz.
 //! Around it: SoundService.DefaultListenerLocation (media_default.rs), a
 //! server's AudioPlayers on its clients (media_playback.rs) and walls and
@@ -443,6 +443,16 @@ struct Action {
     at: f64,
 }
 
+/// What the graph carries from one block to the next.
+#[derive(Default)]
+struct Carried {
+    fx: HashMap<Ref, dsp::Fx>,
+    /// Effects (AudioReverb / AudioEcho) that still hold sound to play after their input stops (node -> channels).
+    fx_tail: HashMap<Ref, usize>,
+    /// (emitter, listener) → the L/R gains the last block ended on.
+    pans: HashMap<(Ref, Ref), (f32, f32)>,
+}
+
 pub struct Media {
     /// (Fx hashing: looked up for every wire several times a frame.)
     wires: rustc_hash::FxHashMap<Ref, WireRec>,
@@ -475,16 +485,14 @@ pub struct Media {
     /// Wires and wirable instances, kept from the document's change journal.
     index: Option<rustudio_core::doc::ClassIndex>,
     players: HashMap<Ref, PlayerState>,
-    fx: HashMap<Ref, dsp::Fx>,
-    /// Effects (AudioReverb / AudioEcho) that still hold sound to play after their input stops (node -> channels).
-    fx_tail: HashMap<Ref, usize>,
+    /// By `Ctx::voices_only`.
+    carried: [Carried; 2],
+    feed: crate::audio::GraphFeed,
     analyzers: HashMap<Ref, AnalyzerState>,
     /// AudioStreamWriter -> frames written and not yet consumed by the graph.
     writers: HashMap<Ref, Ring>,
     /// AudioStreamReader -> frames received from its Input and not yet Read.
     readers: HashMap<Ref, Ring>,
-    /// (emitter, listener) → the L/R gains the last block ended on.
-    pans: HashMap<(Ref, Ref), (f32, f32)>,
     acoustics: acoustics::Acoustics,
     carry: f64,
     actions: Vec<Action>,
@@ -528,12 +536,11 @@ impl Default for Media {
             scanned_at: f64::NEG_INFINITY,
             index: None,
             players: HashMap::new(),
-            fx: HashMap::new(),
-            fx_tail: HashMap::new(),
+            carried: Default::default(),
+            feed: Default::default(),
             analyzers: HashMap::new(),
             writers: HashMap::new(),
             readers: HashMap::new(),
-            pans: HashMap::new(),
             acoustics: Default::default(),
             carry: 0.0,
             actions: Vec::new(),
@@ -1313,6 +1320,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     if misc::newindex(lua, r, class, key, value)? {
         return Ok(true);
     }
+    if (class, key) == ("AudioDeviceInput", "Active") && voice::chat::set_active(lua, r, matches!(value, Value::Boolean(true)))? {
+        return Ok(true);
+    }
     // Studio's clamps.
     if let Some((_, _, lo, hi)) = CLAMPS.iter().find(|(c, p, _, _)| *c == class && *p == key) {
         if let Some(n) = crate::ltypes::num(value) {
@@ -1446,6 +1456,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
             | ("Sound", "SoundId" | "AudioContent" | "MaxDistance")
             | ("AudioSearchParams", "AudioSubtype")
             | ("AudioEmitter" | "AudioListener", "PositionType")
+            | ("AudioDeviceInput", "Active")
     ) || CLAMPS.iter().any(|(c, p, _, _)| *c == class && *p == key)
         || misc::write_acts(class, key)
 }
@@ -3560,18 +3571,21 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         misc::prepare_videos(lua)? || voice::is_default_heard(lua)?
     };
 
-    // Render the graph for this frame. The side that plays it (an audible client,
-    // or a session with no peer) runs on the device's clock like Studio's mixer
-    // thread (audio::graph_demand); otherwise by game time.
+    // Render the graph for this frame. The side that plays it (a client, or a
+    // session with no peer) runs on the device's clock like Studio's mixer
+    // thread (audio::GraphFeed); otherwise by game time.
     let device = {
         let w = world(lua)?;
         (w.side == Side::Client || !w.has_peer)
-            && !w.input.audio_muted
             && w.play_peer.is_none()
             && (frame_audio || lists.has_output())
             && (!edit || plugin_graph)
     };
-    let demand = if device { crate::audio::graph_demand() } else { None };
+    // (without the focus it plays the voice spoken on this computer, no more)
+    let is_muted = world(lua)?.input.audio_muted;
+    let voices_only = device && is_muted && voice::hears_this_computer(lua)?;
+    let device = device && (!is_muted || voices_only);
+    let demand = if device { media(lua)?.feed.demand() } else { None };
     let (drop, n) = match demand {
         Some((drop, keep)) => (drop, drop + keep),
         None => {
@@ -3604,7 +3618,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             acoustics::step(lua, &lists, dt)?;
         }
         let _scope = rustudio_core::bench::scope("media_render");
-        render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio)?;
+        render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio, voices_only)?;
     }
     misc::advance_videos(lua, dt)?;
     // Players advance by exactly what was rendered, so TimePosition, Ended
@@ -3893,12 +3907,16 @@ struct Ctx<'a> {
     frames: HashMap<Ref, Option<Xform>>,
     /// This block's frames from each AudioStreamWriter (take_writer_blocks).
     streams: HashMap<Ref, Buf>,
+    /// Nothing sounds but the voice spoken on this computer.
+    voices_only: bool,
 }
 
 /// Renders `n` frames of the graph. With `device`, the AudioDeviceOutputs'
 /// sum (silence when nothing plays) goes to the device minus the first `drop`
-/// frames (time it already played as silence, see audio::graph_demand).
-fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop: usize, device: bool, frame_audio: bool) -> mlua::Result<()> {
+/// frames (time it already played as silence, see audio::GraphFeed).
+/// `voices_only`: they play just the voice spoken on this computer.
+#[allow(clippy::too_many_arguments)]
+fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop: usize, device: bool, frame_audio: bool, voices_only: bool) -> mlua::Result<()> {
     let client = world(lua)?.side == Side::Client;
     // Writers drain at the graph's rate whether or not anything listens.
     let streams = take_writer_blocks(lua, n)?;
@@ -3911,8 +3929,9 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
     if sinks.is_empty() {
         if device && frame_audio {
             let mut inter = vec![0.0; (n - drop) * 2];
-            misc::mix_video_frames(lua, drop, &mut inter)?;
-            crate::audio::graph_output(&spread(&inter, crate::audio::graph_channels()));
+            misc::mix_video_frames(lua, drop, &mut inter, voices_only)?;
+            let wide = spread(&inter, crate::audio::graph_channels());
+            media(lua)?.feed.output(&wide, voices_only);
         }
         return Ok(());
     }
@@ -3947,8 +3966,10 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         let w = world(lua)?;
         let d = w.d();
         let mut m = media(lua)?;
-        m.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
-        m.fx_tail.retain(|r, _| d.exists(*r));
+        for c in &mut m.carried {
+            c.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
+            c.fx_tail.retain(|r, _| d.exists(*r));
+        }
     }
     let mut ctx = Ctx {
         lua,
@@ -3961,6 +3982,7 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         emitters: &lists.emitters,
         frames: HashMap::new(),
         streams,
+        voices_only: false,
     };
     let (side_out, me) = {
         let w = world(lua)?;
@@ -3973,7 +3995,7 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
     // the device.
     let wide = crate::audio::graph_channels();
     let mut speakers: Option<Buf> = None;
-    for (r, kind) in sinks {
+    for &(r, kind) in &sinks {
         if kind == SinkKind::SpeechToText {
             let wired = ctx.inputs.contains_key(&(r, "Input".to_string()));
             if misc::speech::listens(lua, r, wired)? {
@@ -4038,22 +4060,19 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
                     // unset or the local player.
                     let player = pref(world(lua)?.d(), r, "Player");
                     if side_out && (player.is_none() || player == me) {
-                        let mut st = dsp::convert(&b, wide);
-                        // (A stream writer's block may be shorter than the frame.)
-                        for c in st.iter_mut() {
-                            c.resize(n, 0.0);
-                        }
-                        match &mut speakers {
-                            Some(sum) => {
-                                for (o, i) in sum.iter_mut().zip(&st) {
-                                    for (a, b) in o.iter_mut().zip(i) {
-                                        *a += b;
-                                    }
-                                }
-                            }
-                            None => speakers = Some(st),
-                        }
+                        play(&mut speakers, &b, wide, n);
                     }
+                }
+            }
+        }
+    }
+    if voices_only {
+        let mut voices = Ctx { memo: HashMap::new(), streams: HashMap::new(), voices_only, ..ctx };
+        for (r, _) in sinks.iter().filter(|(_, kind)| *kind == SinkKind::DeviceOutput) {
+            let player = pref(world(lua)?.d(), *r, "Player");
+            if player.is_none() || player == me {
+                if let Some(b) = in_mix(&mut voices, *r, "Input")? {
+                    play(&mut speakers, &b, wide, n);
                 }
             }
         }
@@ -4062,7 +4081,7 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
     if let Some(st) = &speakers {
         render_tests::hear(st);
     }
-    if side_out && (device || speakers.is_some()) {
+    if device || (side_out || voices_only) && speakers.is_some() {
         let mut inter = Vec::with_capacity((n - drop) * wide);
         if let Some(st) = speakers {
             for i in drop..n {
@@ -4073,18 +4092,37 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         }
         if device && frame_audio {
             if wide == 2 {
-                misc::mix_video_frames(lua, drop, &mut inter)?;
+                misc::mix_video_frames(lua, drop, &mut inter, voices_only)?;
             } else {
                 let mut stereo = vec![0.0; (n - drop) * 2];
-                misc::mix_video_frames(lua, drop, &mut stereo)?;
+                misc::mix_video_frames(lua, drop, &mut stereo, voices_only)?;
                 for (o, s) in inter.iter_mut().zip(spread(&stereo, wide).iter()) {
                     *o += s;
                 }
             }
         }
-        crate::audio::graph_output(&inter);
+        media(lua)?.feed.output(&inter, voices_only);
     }
     Ok(())
+}
+
+/// Adds an AudioDeviceOutput's block to what the device plays.
+fn play(speakers: &mut Option<Buf>, b: &Buf, wide: usize, n: usize) {
+    let mut st = dsp::convert(b, wide);
+    // (A stream writer's block may be shorter than the frame.)
+    for c in st.iter_mut() {
+        c.resize(n, 0.0);
+    }
+    match speakers {
+        Some(sum) => {
+            for (o, i) in sum.iter_mut().zip(&st) {
+                for (a, b) in o.iter_mut().zip(i) {
+                    *a += b;
+                }
+            }
+        }
+        None => *speakers = Some(st),
+    }
 }
 
 /// Interleaved stereo on the front two of `wide` channels.
@@ -4142,6 +4180,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
         None => std::borrow::Cow::Owned(class_of(world(lua)?.d(), node)),
     };
     let out = match class.as_ref() {
+        "AudioPlayer" | "VideoPlayer" | "AudioTextToSpeech" if ctx.voices_only => None,
         "AudioPlayer" => {
             let w = world(lua)?;
             let m = media(lua)?;
@@ -4184,7 +4223,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
         "AudioListener" => render_listener(ctx, node)?,
         // Silent and without a message, which matches Studio's observed behaviour.
         "AudioWindSynthesizer" => None,
-        "AudioDeviceInput" => voice::output(lua, node, n)?,
+        "AudioDeviceInput" => voice::output(lua, node, n, ctx.voices_only)?,
         "AudioTextToSpeech" => misc::speech::render(lua, node, n)?,
         // What Write() buffered, this block's share (see "stream pair").
         "AudioStreamWriter" => ctx.streams.get(&node).cloned(),
@@ -4207,7 +4246,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
             let input = in_mix(ctx, node, "Input")?;
             let w = world(lua)?;
             let mut m = media(lua)?;
-            let m = &mut *m;
+            let m = &mut m.carried[ctx.voices_only as usize];
             // Without input an effect that still holds sound (echoes to come,
             // a ringing reverb) plays it out as wide as it was fed.
             let fed = input.is_some();
@@ -4260,6 +4299,7 @@ fn frame_cached(ctx: &mut Ctx, r: Ref) -> mlua::Result<Option<Xform>> {
 /// (which clicks on every frame of a moving source).
 fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
     let lua = ctx.lua;
+    let kept = ctx.voices_only as usize;
     let Some(fl) = frame_cached(ctx, li)? else { return Ok(None) };
     let mut out: Option<Buf> = None;
     // What the simulated emitters send to the reverb of the surroundings.
@@ -4278,21 +4318,21 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
             }
             None => (0.0, 0.0),
         };
-        let from = media(lua)?.pans.get(&(em, li)).copied();
+        let from = media(lua)?.carried[kept].pans.get(&(em, li)).copied();
         if target == (0.0, 0.0) && from.is_none_or(|f| f == (0.0, 0.0)) {
-            media(lua)?.pans.remove(&(em, li));
+            media(lua)?.carried[kept].pans.remove(&(em, li));
             continue;
         }
         let Some(x) = in_mix(ctx, em, "Input")? else {
-            media(lua)?.pans.remove(&(em, li));
+            media(lua)?.carried[kept].pans.remove(&(em, li));
             continue;
         };
         // A source that just started begins at its gain; one already heard glides.
         let from = from.unwrap_or(target);
-        media(lua)?.pans.insert((em, li), target);
+        media(lua)?.carried[kept].pans.insert((em, li), target);
         let mut mono = dsp::convert(&x, 1);
         if let Some(p) = path {
-            media(lua)?.acoustics.muffle(em, li, &mut mono[0]);
+            media(lua)?.acoustics.muffle(em, li, ctx.voices_only, &mut mono[0]);
             if p.send > 0.0 {
                 let to = sent.get_or_insert_with(|| vec![0.0; ctx.n]);
                 // (a room rings with what reaches the listener)
@@ -4310,7 +4350,7 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
             o[1][i] += s * (from.1 + (target.1 - from.1) * k);
         }
     }
-    media(lua)?.acoustics.echo(li, sent, &mut out, ctx.n);
+    media(lua)?.acoustics.echo(li, ctx.voices_only, sent, &mut out, ctx.n);
     Ok(out)
 }
 

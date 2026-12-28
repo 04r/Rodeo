@@ -26,7 +26,9 @@ impl Game {
                 rustudio_settings::set_microphone(is_allowed);
             }
         }
-        if status.is_wanted {
+        // (Roblox's own button does while it is on the screen, but it can't say
+        // what is wrong)
+        if status.is_wanted && (!status.has_button || status.problem.is_some()) {
             if button(ctx, view, &status) {
                 microphone.set_muted(!status.is_muted);
             }

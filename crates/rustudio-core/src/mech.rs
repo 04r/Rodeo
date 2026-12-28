@@ -1847,6 +1847,13 @@ pub const VOICE_QUEUE_PACKETS: usize = 100;
 /// How far behind the network another player's voice is played, to even out
 /// when its packets arrive.
 pub const VOICE_JITTER_DELAY_S: f64 = 0.06;
+/// Somebody talks until this long after the last packet of their voice.
+pub const VOICE_TALKING_S: f64 = 0.15;
+/// Of the clients without the focus that hear the same voice only the loudest
+/// plays it. Another takes over once it is this many times louder (3.5 dB).
+pub const VOICE_LOUDEST_BY: f32 = 1.5;
+/// What remains of a voice's level after each 128 frames: it halves in 60 ms.
+pub const VOICE_LOUDEST_FALL: f32 = 0.97;
 /// How far behind the microphone the local graph reads it.
 pub const MICROPHONE_DELAY_S: f64 = 0.03;
 /// Voice further behind than this, on top of its delay, jumps to the present.

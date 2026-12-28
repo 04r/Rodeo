@@ -13,6 +13,9 @@
 //! - Default voice with UseAudioApi Enabled is voice_default.luau. Otherwise
 //!   it has no instances: each voice is played from its character
 //!   ([`mix_default`]).
+//! - A client without the focus is silent but for the voice of the player at
+//!   this computer (media.rs `render`): whoever tests with several clients
+//!   speaks in one and is heard in the others.
 //! - Players don't hear themselves out of their own character
 //!   ([`is_own_voice`]).
 
@@ -23,6 +26,9 @@ use mlua::{Lua, MultiValue, Value};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::ustr;
 
+#[path = "media_voice_chat.rs"]
+pub mod chat;
+
 use super::{arg, in_dm, local_player, media, one, pb, pe, pf, pref};
 use crate::microphone::{self, Microphone};
 use crate::runtime::*;
@@ -32,13 +38,15 @@ use rustudio_core::mech;
 
 pub struct Voice {
     microphone: microphone::User,
-    /// Whether this client was being recorded at its last step.
-    is_open: bool,
+    /// Whether this client's voice was on at its last step.
+    is_live: bool,
     /// Every AudioDeviceInput in the DataModel, from `nodes`.
     inputs: Vec<Ref>,
     nodes: Arc<[(Ref, String)]>,
     /// The other players, by Player, as their packets come in.
     speakers: HashMap<Ref, Speaker>,
+    /// When each of them was last heard (World::time).
+    heard_at: HashMap<Ref, f64>,
     /// This block of each player's voice: their AudioDeviceInputs share it.
     blocks: HashMap<Ref, Option<Vec<f32>>>,
     /// The left and right gain each default voice ended its last block on.
@@ -47,6 +55,7 @@ pub struct Voice {
     /// On the server: the players whose microphone is on.
     speaking: HashSet<Ref>,
     is_default_begun: bool,
+    chat: chat::Chat,
     /// The browser version said that it has no microphone.
     is_web_told: bool,
 }
@@ -63,10 +72,12 @@ impl Voice {
     fn new(microphone: &Arc<Microphone>) -> Self {
         Self {
             microphone: microphone.user(),
-            is_open: false,
+            is_live: false,
             inputs: Vec::new(),
             nodes: Arc::from(Vec::new()),
             speakers: HashMap::new(),
+            heard_at: HashMap::new(),
+            chat: chat::Chat::default(),
             blocks: HashMap::new(),
             gains: HashMap::new(),
             outgoing: Outgoing::default(),
@@ -129,6 +140,12 @@ fn default_voice(d: &Document) -> (bool, bool) {
     let Some(service) = d.find_child(d.dom.root_ref(), "VoiceChatService") else { return (true, false) };
     const ENABLED: u32 = 2; // Enum.AudioApiRollout.Enabled
     (pb(d, service, "EnableDefaultVoice", true), pe(d, service, "UseAudioApi", 0) == ENABLED)
+}
+
+/// Whether voices are AudioDeviceInputs (UseAudioApi, and its older spelling
+/// UseNewAudioApi).
+pub fn is_made_of_instances(d: &Document) -> bool {
+    default_voice(d).1
 }
 
 /// Whether `player` has the default voice that has no instances.
@@ -210,6 +227,7 @@ fn note_nodes(lua: &Lua, nodes: Arc<[(Ref, String)]>) -> mlua::Result<()> {
         let w = world(lua)?;
         let d = w.d();
         v.speakers.retain(|p, _| d.exists(*p));
+        v.heard_at.retain(|p, _| d.exists(*p));
         v.gains.retain(|p, _| d.exists(*p));
         v.speaking.retain(|p| d.exists(*p));
         nodes
@@ -251,7 +269,7 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         voice(lua)?.microphone.release();
         return Ok(());
     };
-    let (own, is_needed, has_company) = {
+    let (own, my_id, has_voice, is_needed, has_company) = {
         let v = voice(lua)?;
         let w = world(lua)?;
         let m = media(lua)?;
@@ -259,39 +277,41 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         let own: Vec<Ref> = v.inputs.iter().copied().filter(|i| pref(d, *i, "Player") == Some(me)).collect();
         let has_company = players(d).any(|p| p != me);
         let goes_somewhere = |i: &Ref| reaches_sink(d, &m, me, *i);
-        let is_heard = own
-            .iter()
-            .any(|i| in_dm(d, *i) && !pb(d, *i, "Muted", false) && (has_company || goes_somewhere(i)));
+        let is_hidden = has_company && has_hidden_voice(d, &own, me);
+        let heard: Vec<Ref> = own.iter().copied().filter(|i| in_dm(d, *i) && (has_company || goes_somewhere(i))).collect();
+        let has_voice = is_hidden || !heard.is_empty();
         // (the client that has the speakers has the microphone: the focused one)
-        let is_needed = !w.input.audio_muted && (is_heard || has_company && has_hidden_voice(d, &own, me));
-        (own, is_needed, has_company)
+        let is_needed = !w.input.audio_muted && (is_hidden || heard.iter().any(|i| !pb(d, *i, "Muted", false)));
+        (own, user_id(d, me), has_voice, is_needed, has_company)
     };
     if cfg!(target_arch = "wasm32") && is_needed && !std::mem::replace(&mut voice(lua)?.is_web_told, true) {
         let why = "AudioDeviceInput and voice chat are not available in the web version";
         world(lua)?.output.push((rustudio_core::log::Level::Warn, why.into()));
     }
-    let is_open = {
+    let (is_live, has_spoken) = {
         let mut v = voice(lua)?;
         if is_needed {
-            v.microphone.claim(has_peer && has_company);
+            v.microphone.claim(my_id, has_peer && has_company);
         } else {
             v.microphone.release();
         }
         let packets = v.microphone.take_packets();
+        let has_spoken = !packets.is_empty();
         v.outgoing.packets.extend(packets);
-        let is_open = v.microphone.is_open();
-        if is_open != v.is_open {
-            v.is_open = is_open;
-            v.outgoing.active = Some(is_open);
-            if is_open {
+        let is_live = is_needed && v.microphone.is_live();
+        if is_live != v.is_live {
+            v.is_live = is_live;
+            v.outgoing.active = Some(is_live);
+            if is_live {
                 v.speaking.insert(me);
             } else {
                 v.speaking.remove(&me);
             }
         }
-        is_open
+        (is_live, has_spoken)
     };
-    set_active(lua, &own, |p| (p == me).then_some(is_open))
+    set_active(lua, &own, |p| (p == me).then_some(is_live))?;
+    chat::step(lua, me, chat::Now { has_voice, is_live, has_spoken })
 }
 
 /// Whether `input` is wired to something that is actually listening (skipping
@@ -307,7 +327,7 @@ fn reaches_sink(d: &Document, m: &super::Media, me: Ref, input: Ref) -> bool {
             (ends.0 == cur).then_some(ends.2)
         });
         for target in outgoing {
-            if is_own_mouth(d, me, input, target) {
+            if is_own_mouth(d, me, input, target) || is_core_meter(d, target) {
                 continue;
             }
             if d.class_of(target).as_deref() == Some("AudioSpeechToText") {
@@ -334,6 +354,13 @@ fn reaches_sink(d: &Document, m: &super::Media, me: Ref, input: Ref) -> bool {
     false
 }
 
+/// Whether `target` is where Roblox's CoreScripts measure a voice for its
+/// icon. Their meters listen as long as the player is there.
+fn is_core_meter(d: &Document, target: Ref) -> bool {
+    let service = d.find_child(d.dom.root_ref(), "RobloxReplicatedStorage");
+    d.class_of(target).as_deref() == Some("AudioAnalyzer") && service.is_some_and(|s| d.is_ancestor(s, target))
+}
+
 /// AudioDeviceInput.Active, which only the engine writes.
 fn set_active(lua: &Lua, inputs: &[Ref], active: impl Fn(Ref) -> Option<bool>) -> mlua::Result<()> {
     for &i in inputs {
@@ -357,7 +384,9 @@ pub fn take_outgoing(lua: &Lua) -> Outgoing {
 
 /// A client receives what `speaker` (a Player) says.
 pub fn receive(lua: &Lua, speaker: Ref, packet: Packet) {
+    let now = world(lua).map_or(0.0, |w| w.time);
     if let Ok(mut v) = voice(lua) {
+        v.heard_at.insert(speaker, now);
         v.speakers.entry(speaker).or_default().receive(packet);
     }
 }
@@ -388,18 +417,34 @@ fn block(v: &mut Voice, me: Option<Ref>, player: Ref, n: usize) -> Option<&Vec<f
 }
 
 /// What comes out of an AudioDeviceInput: its Player's voice, for a listener
-/// who may hear it. Nothing on the server.
-pub fn output(lua: &Lua, node: Ref, n: usize) -> mlua::Result<Option<super::dsp::Buf>> {
+/// who may hear it. Nothing on the server. `voices_only`: just the voice of
+/// the player at this computer (the focused client plays the others).
+pub fn output(lua: &Lua, node: Ref, n: usize, voices_only: bool) -> mlua::Result<Option<super::dsp::Buf>> {
     let w = world(lua)?;
     let d = w.d();
     let me = local_player(&w);
     let (Some(player), Some(me)) = (pref(d, node, "Player"), me) else { return Ok(None) };
-    if pb(d, node, "Muted", false) || !may_hear(d, node, user_id(d, me)) {
+    if pb(d, node, "Muted", false) || pb(d, node, "MutedByLocalUser", false) || !may_hear(d, node, user_id(d, me)) {
         return Ok(None);
     }
     let volume = pf(d, node, "Volume", 1.0);
     let mut v = voice(lua)?;
+    if voices_only && !is_at_this_computer(d, &v, player) || v.chat.is_silenced(user_id(d, player)) {
+        return Ok(None);
+    }
     Ok(block(&mut v, Some(me), player, n).map(|b| vec![b.iter().map(|s| s * volume).collect()]))
+}
+
+/// Whether `player`, another one, speaks (or spoke last) into this
+/// computer's microphone: in the client that has the focus.
+fn is_at_this_computer(d: &Document, v: &Voice, player: Ref) -> bool {
+    v.speakers.contains_key(&player) && v.microphone.speaker() == Some(user_id(d, player))
+}
+
+/// Whether this client has heard the player at this computer.
+pub fn hears_this_computer(lua: &Lua) -> mlua::Result<bool> {
+    let (v, w) = (voice(lua)?, world(lua)?);
+    Ok(v.speakers.keys().any(|p| is_at_this_computer(w.d(), &v, *p)))
 }
 
 /// Whether [`mix_default`] has something to play.
@@ -409,8 +454,9 @@ pub fn is_default_heard(lua: &Lua) -> mlua::Result<bool> {
 }
 
 /// The default voice without instances: adds the other players, each from
-/// its character, to the device's block, whose first `drop` frames are skipped.
-pub fn mix_default(lua: &Lua, drop: usize, stereo: &mut [f32]) -> mlua::Result<()> {
+/// its character, to the device's block, whose first `drop` frames are
+/// skipped. `voices_only`: as in [`output`].
+pub fn mix_default(lua: &Lua, drop: usize, stereo: &mut [f32], voices_only: bool) -> mlua::Result<()> {
     if !is_default_heard(lua)? {
         return Ok(());
     }
@@ -420,7 +466,10 @@ pub fn mix_default(lua: &Lua, drop: usize, stereo: &mut [f32]) -> mlua::Result<(
     let (ears, right) = super::misc::listener(&w);
     let speakers: Vec<Ref> = v.speakers.keys().copied().collect();
     for player in speakers {
-        if !has_hidden_voice(d, &v.inputs, player) {
+        if !has_hidden_voice(d, &v.inputs, player)
+            || voices_only && !is_at_this_computer(d, &v, player)
+            || v.chat.is_silenced(user_id(d, player))
+        {
             continue;
         }
         let mouth = pref(d, player, "Character")
@@ -500,8 +549,8 @@ mod tests {
     use rustudio_core::rustudio_settings::Permission;
     use rustudio_core::time::{Duration, Instant};
 
-    /// A person's allowed microphone with a steady sound.
-    fn humming() -> Arc<Microphone> {
+    /// A person's microphone with a steady sound.
+    fn humming(permission: Permission) -> Arc<Microphone> {
         let open = |ring: Arc<Ring>| {
             let (start, mut made) = (Instant::now(), 0);
             Ok(Device {
@@ -515,7 +564,7 @@ mod tests {
                 stream: Box::new(()),
             })
         };
-        let microphone = Microphone::new(open, || Permission::Allowed);
+        let microphone = Microphone::new(open, move || permission);
         microphone.arm();
         microphone
     }
@@ -532,7 +581,7 @@ mod tests {
         w.side = Side::Client;
         rt.enter(w);
         rt.bind_globals().unwrap();
-        let microphone = humming();
+        let microphone = humming(Permission::Allowed);
         use_microphone(&rt.lua, &microphone);
         rt.lua.load(lua).set_name("=t").exec().unwrap();
         (rt, microphone)
@@ -620,7 +669,7 @@ mod tests {
                 seq += 1;
                 voice(&rt.lua).unwrap().blocks.clear();
                 let mut stereo = [0.0; crate::opus::FRAME * 2];
-                mix_default(&rt.lua, 0, &mut stereo).unwrap();
+                mix_default(&rt.lua, 0, &mut stereo, false).unwrap();
                 level = stereo.as_chunks::<2>().0.iter().fold((0.0, 0.0), |m, s| (m.0.max(s[0].abs()), m.1.max(s[1].abs())));
             }
             level
@@ -630,6 +679,154 @@ mod tests {
         let (_, far) = heard(43.5);
         assert!((0.15..0.35).contains(&(far / right)), "half way a quarter: {far} of {right}");
         assert_eq!(heard(90.0), (0.0, 0.0));
+        // Without the focus only the voice spoken on this computer.
+        let _ = heard(0.0);
+        for (speaker, is_heard) in [(9, false), (0, true)] {
+            microphone.user().claim(speaker, true);
+            let mut stereo = [0.0; 64];
+            mix_default(&rt.lua, 0, &mut stereo, true).unwrap();
+            assert_eq!(stereo.iter().any(|s| *s != 0.0), is_heard);
+        }
+    }
+
+    /// Several clients of one test on one computer: the person speaks in the
+    /// focused one, and the others play the voice, but not the game's sounds.
+    #[test]
+    fn a_client_without_the_focus_plays_only_the_voice_spoken_here() {
+        use super::super::{render_tests::listen, tests_store_tone};
+        tests_store_tone("rbxassetid://9900015001", 5.0);
+        let (rt, microphone) = client(
+            r#"
+            function wire(from, to)
+                local wire = Instance.new("Wire")
+                wire.SourceInstance, wire.TargetInstance, wire.Parent = from, to, to
+            end
+            out = Instance.new("AudioDeviceOutput")
+            out.Parent = workspace
+            game_sound = Instance.new("AudioPlayer")
+            game_sound.Asset = "rbxassetid://9900015001"
+            game_sound.Parent = workspace
+            wire(game_sound, out)
+        "#,
+        );
+        let other = {
+            let mut w = world(&rt.lua).unwrap();
+            w.input.audio_muted = true;
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            d.dom.insert(players, InstanceBuilder::new("Player").with_name("Other").with_property("UserId", 8i64))
+        };
+        let voice = r#"
+            local input = Instance.new("AudioDeviceInput")
+            input.Player = game:GetService("Players").Other
+            input.Parent = input.Player
+            local fader = Instance.new("AudioFader")
+            fader.Volume = 0.5
+            fader.Parent = workspace
+            wire(input, fader)
+            wire(fader, out)
+            game_sound:Play()"#;
+        rt.lua.load(voice).exec().unwrap();
+        let focused = microphone.user();
+        let mut encoder = crate::opus::Encoder::new();
+        let mut sent = 0;
+        // How loud the sound (440 Hz) and the voice (200 Hz) are.
+        let mut heard = |is_speaking: bool, speaker: i64| {
+            focused.claim(speaker, true);
+            let (before, mut all) = (sent, Vec::new());
+            for step in 1..=60 {
+                while is_speaking && (sent - before) * crate::opus::FRAME < step * 800 {
+                    let at = sent * crate::opus::FRAME;
+                    let tone = |i| ((at + i) as f32 / 48000.0 * std::f32::consts::TAU * 200.0).sin() * 0.5;
+                    let opus = encoder.encode(&std::array::from_fn(tone)).unwrap().to_vec();
+                    receive(&rt.lua, other, Packet { seq: sent as u32, opus });
+                    sent += 1;
+                }
+                all.extend(listen(&rt, 1).into_iter().next().unwrap_or_default());
+            }
+            let rest = &all[all.len() / 2..];
+            let level = |hz: f32| {
+                let turn = |i: usize| i as f32 / 48000.0 * std::f32::consts::TAU * hz;
+                let sum = rest.iter().enumerate().fold((0.0, 0.0), |(a, b), (i, s)| (a + s * turn(i).sin(), b + s * turn(i).cos()));
+                2.0 * f32::hypot(sum.0, sum.1) / rest.len().max(1) as f32
+            };
+            (level(440.0), level(200.0))
+        };
+        assert_eq!(heard(false, 8), (0.0, 0.0), "nobody speaks");
+        assert_eq!(heard(true, 9), (0.0, 0.0), "somebody elsewhere: the focused client plays that");
+        let (sound, voice) = heard(true, 8);
+        assert!(sound < 0.02 && (0.1..0.3).contains(&voice), "the voice, as the place wired it: {sound} {voice}");
+        world(&rt.lua).unwrap().input.audio_muted = false;
+        assert!(heard(false, 8).0 > 0.3, "the game's sounds come back with the focus");
+    }
+
+    /// What the CoreScripts' microphone button needs: they are told there is
+    /// voice, and their mute is the person's, both ways.
+    #[test]
+    fn the_core_scripts_button_mutes_the_microphone() {
+        let (rt, microphone) = client("");
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            d.dom.insert(players, InstanceBuilder::new("Player").with_name("Other").with_property("UserId", 8i64));
+        }
+        let core = |code: &str| {
+            security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(code).exec())
+                .unwrap_or_else(|e| panic!("{code}: {e}"))
+        };
+        run(&rt, 0.3);
+        core(
+            r#"
+            assert(game:GetEngineFeature("VoiceChatSupported") and game:GetEngineFeature("UseNewVoiceChatService"))
+            V = game:GetService("VoiceChatInternal")
+            assert(V:GetVoiceChatApiVersion() >= 3 and V:GetVoiceChatAvailable() == 2)
+            game:GetService("VoiceChatService"):joinVoice()
+            assert(V:JoinByGroupIdToken("default", true) and V:IsPublishPaused(), "joins muted")
+            shown, is_late = true, false
+            V.TempSetMicMutedToggleMic:Connect(function()
+                -- (they may have asked for the right state in between)
+                shown = not (if is_late then V:IsPublishPaused() else shown)
+                is_late = false
+                V:PublishPause(shown)
+            end)
+        "#,
+        );
+        run(&rt, 0.3);
+        assert!(!microphone.status().is_open, "nobody pressed the button yet");
+        core("assert(V.VoiceChatState == Enum.VoiceChatState.Joined) shown = false V:PublishPause(false)");
+        run(&rt, 0.3);
+        assert!(microphone.status().is_open, "unmuted there");
+        // Muted in the window: their button follows, and doesn't unmute.
+        core("is_late = true");
+        microphone.set_muted(true);
+        run(&rt, 0.3);
+        assert!(!microphone.status().is_open, "their answer isn't a click");
+        run(&rt, 1.2);
+        core("assert(shown and V:IsPublishPaused())");
+        microphone.set_muted(false);
+        run(&rt, 0.3);
+        core("assert(not shown and not V:IsPublishPaused())");
+        assert!(microphone.status().is_open);
+        core("shown = true V:PublishPause(true)");
+        run(&rt, 0.1);
+        assert!(!microphone.status().is_open, "muted there");
+        // A script of the place learns and changes nothing.
+        let place = r#"
+            local V = game:GetService("VoiceChatInternal")
+            assert(V:GetVoiceChatAvailable() == -1)
+            pcall(function() V:PublishPause(false) end)"#;
+        rt.lua.load(place).exec().unwrap();
+        run(&rt, 0.1);
+        assert!(!microphone.status().is_open);
+        // Refused: no voice to show a button for, and nothing opens it.
+        let refused = humming(Permission::Denied);
+        use_microphone(&rt.lua, &refused);
+        core("V:JoinByGroupIdToken('default', true)");
+        run(&rt, 0.1);
+        core("assert(V.VoiceChatState ~= Enum.VoiceChatState.Joined) V:PublishPause(false)");
+        run(&rt, 0.1);
+        assert!(!refused.status().is_open);
     }
 
     #[test]
