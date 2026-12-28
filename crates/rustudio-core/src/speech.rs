@@ -4,8 +4,11 @@
 //! - Nothing is sent unless the app said that a person drives this run
 //!   ([`allow_run`]). Tests, headless runs, screenshots, benchmarks and tool
 //!   commands never say so.
-//! - An MCP client that runs code or plays switches both off until the
-//!   person presses Play again ([`agent_ran`], [`person_plays`]).
+//! - A program that runs code or plays (an MCP client, the assistant, the
+//!   control socket) switches both off until the person presses Play
+//!   ([`agent_ran`], [`person_plays`]). The microphone follows the same rule.
+//!   A session that starts by itself (a teleport, a plugin's playtest)
+//!   doesn't end it.
 //! - Text-to-speech is on, with a setting to turn it off.
 //! - Speech-to-text is off until the person says yes to the place that wants
 //!   it. The answer is kept in the settings, by place. Scripts reach none of
@@ -21,7 +24,7 @@ use crate::time::Instant;
 
 /// The settings key of the answers: `{place key: {"name", "allow"}}`.
 const PLACES: &str = "speech_to_text_places";
-/// How long after an MCP call a Play may still be its doing.
+/// How long after a program's call a press of Play may still be its doing.
 const AGENT_START_S: f32 = 5.0;
 
 static PERSON: AtomicBool = AtomicBool::new(false);
@@ -34,7 +37,7 @@ struct State {
     /// This session's answer, for a place the settings can't name.
     answer: Option<bool>,
     asking: bool,
-    /// The last MCP call that ran something, until the person plays.
+    /// When a program last ran something, until the person plays.
     agent: Option<Instant>,
 }
 
@@ -81,16 +84,21 @@ fn run_refused() -> Option<&'static str> {
     if !PERSON.load(Ordering::SeqCst) || crate::deterministic() || crate::sim_clock::on() || crate::assets::offline() {
         return Some("not available in an automated or offline run");
     }
-    state().agent.is_some().then_some("not available while an MCP client controls rustudio (press Play yourself)")
+    agent_controls().then_some("not available while a program (an MCP client, the assistant) controls rustudio: press Play yourself")
 }
 
-/// An MCP call ran code, a plugin, the UI or Play.
+/// Whether a program, not the person, may be behind what the place does.
+pub fn agent_controls() -> bool {
+    state().agent.is_some()
+}
+
+/// A program ran code, a plugin, the UI or Play.
 pub fn agent_ran() {
     state().agent = Some(Instant::now());
     EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Play starts, with no MCP call under way.
+/// The person pressed Play, with no program's call under way.
 pub fn person_plays() {
     let mut s = state();
     if s.agent.is_some_and(|t| t.elapsed().as_secs_f32() > AGENT_START_S) {
@@ -253,8 +261,13 @@ mod tests {
         agent_ran();
         assert!(text_to_speech().is_err());
         ask();
-        assert_eq!(question(), None, "an MCP client could answer it");
+        assert_eq!(question(), None, "a program could answer it");
         person_plays();
         assert!(text_to_speech().is_err(), "the call may have pressed Play");
+        state().agent = Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        set_place(place(None));
+        assert!(agent_controls() && text_to_speech().is_err(), "a new session alone changes nothing");
+        person_plays();
+        assert!(!agent_controls() && text_to_speech().is_ok());
     }
 }

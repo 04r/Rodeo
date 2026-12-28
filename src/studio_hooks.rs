@@ -125,7 +125,6 @@ impl Editor {
         if self.defer_play_until_loaded(mode) {
             return;
         }
-        self.note_person_plays();
         // (a teleport's new session keeps the Output, as Studio's does)
         let teleport = self.game.teleport_to.as_ref().map(|t| t.place_id);
         let clear_output = teleport.is_none()
@@ -182,15 +181,7 @@ impl Editor {
         self.sync_play_tools();
     }
 
-    /// Play without an MCP call behind it lets speech reach Roblox again.
-    fn note_person_plays(&self) {
-        if self.mcp.idle() {
-            rustudio_core::speech::person_plays();
-        }
-    }
-
     pub fn start_play_multi(&mut self, client_count: usize) {
-        self.note_person_plays();
         if self.game.is_playing() || self.game.is_play_starting() {
             return;
         }

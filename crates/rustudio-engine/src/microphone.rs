@@ -8,8 +8,9 @@
 //!   default is to ask),
 //! - a running Play session's client asks for it, again every frame
 //!   ([`User::claim`]: it has an unmuted voice that can be heard),
-//! - the person started that session, not a program
-//!   ([`Microphone::block_session`]),
+//! - no program (an MCP client, the assistant, the control socket) ran
+//!   anything since the person last pressed Play, the rule of
+//!   rustudio-core's speech.rs ([`permission`]),
 //! - the person hasn't muted it in the indicator shown while it is open
 //!   (rustudio-player's microphone_ui.rs).
 //!
@@ -106,8 +107,6 @@ struct State {
     is_armed: bool,
     /// Counts the Play sessions: users of an ended one get nothing more.
     session: u64,
-    /// This session was started by a program, not by the person.
-    is_blocked: bool,
     last_user: u64,
     claim: Option<Claim>,
     is_muted: bool,
@@ -147,8 +146,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// This computer's microphone.
 pub fn shared() -> &'static Arc<Microphone> {
     static MICROPHONE: LazyLock<Arc<Microphone>> =
-        LazyLock::new(|| Microphone::new(device::open_default, rustudio_core::rustudio_settings::microphone));
+        LazyLock::new(|| Microphone::new(device::open_default, permission));
     &MICROPHONE
+}
+
+/// The person's answer, or no while a program controls rustudio: it isn't
+/// opened then and nobody is asked.
+pub fn permission() -> Permission {
+    if rustudio_core::speech::agent_controls() {
+        return Permission::Denied;
+    }
+    rustudio_core::rustudio_settings::microphone()
 }
 
 impl Microphone {
@@ -186,16 +194,6 @@ impl Microphone {
     pub fn end_session(&self) {
         let mut s = lock(&self.state);
         s.session += 1;
-        s.is_blocked = false;
-        s.claim = None;
-        self.settle(&mut s);
-    }
-
-    /// The running Play session may not use the microphone and nobody is
-    /// asked: a program (an MCP client, the control socket) started it.
-    pub fn block_session(&self) {
-        let mut s = lock(&self.state);
-        s.is_blocked = true;
         s.claim = None;
         self.settle(&mut s);
     }
@@ -344,7 +342,7 @@ impl User {
     /// packets for other players too.
     pub fn claim(&self, is_sending: bool) {
         let mut s = lock(&self.microphone.state);
-        if s.session == self.session && !s.is_blocked {
+        if s.session == self.session {
             s.claim = Some(Claim { user: self.id, at: Instant::now(), is_sending });
             self.microphone.settle(&mut s);
         }
@@ -553,7 +551,7 @@ mod tests {
     #[test]
     fn it_records_while_claimed_and_closes_for_every_reason() {
         type End = fn(&Arc<Microphone>, &Arc<Fake>, &User);
-        let ends: [(&str, End); 6] = [
+        let ends: [(&str, End); 5] = [
             ("release", |_, _, u| u.release()),
             ("mute", |m, _, _| m.set_muted(true)),
             ("stop", |m, _, u| {
@@ -562,10 +560,6 @@ mod tests {
             }),
             ("denied", |_, f, u| {
                 *lock(&f.permission) = Some(Permission::Denied);
-                u.claim(true);
-            }),
-            ("a program's session", |m, _, u| {
-                m.block_session();
                 u.claim(true);
             }),
             // (its game hangs)

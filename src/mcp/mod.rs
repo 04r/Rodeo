@@ -898,14 +898,19 @@ impl crate::app::Editor {
         self.mcp.deliver_reply(reply, r);
     }
 
-    /// Runs a call (allowed, confirmed).
-    pub(crate) fn mcp_run(&mut self, ctx: &egui::Context, job: Job, act: u64) {
-        // From here on the client's code, not the person, may be behind what
+    /// A tool call of a program: an MCP client or the assistant.
+    pub(crate) fn agent_call(&mut self, ctx: &egui::Context, tool: &str, args: &J) -> Step {
+        // From here on the program's code, not the person, may be behind what
         // the place does.
-        if matches!(job.tool.as_str(), "run_luau" | "load_plugin" | "reload_plugin" | "ui_action" | "play" | "send_input") {
+        if matches!(tool, "run_luau" | "load_plugin" | "reload_plugin" | "ui_action" | "play" | "send_input") {
             rustudio_core::speech::agent_ran();
         }
-        let step = self.mcp_call(ctx, &job.tool, &job.args);
+        self.mcp_call(ctx, tool, args)
+    }
+
+    /// Runs a call (allowed, confirmed).
+    pub(crate) fn mcp_run(&mut self, ctx: &egui::Context, job: Job, act: u64) {
+        let step = self.agent_call(ctx, &job.tool, &job.args);
         match step {
             Step::Done(r) => self.mcp_finish(job.reply, act, r),
             Step::Wait(op, limit) => self.mcp.pending.push(Pending { reply: job.reply, act, op, deadline: Instant::now() + limit }),
