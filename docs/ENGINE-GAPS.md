@@ -69,6 +69,12 @@ ordinary icon. The separate Studio ExplorerIconContent override remains open.
 Opus audio with live volume, seek, pause and loop handling. Spatial gains
 are estimates. Windows and browser decoding and browser audio output remain open.
 
+## Audio objects
+
+| Feature | Status |
+|---|---|
+| SoundService.DefaultListenerLocation | **done**: Roblox's CoreScripts make the listener where they are installed; without them the client makes the same AudioListener, Wire and AudioDeviceOutput itself |
+
 ## InputBinding.UIButton (buttons bound to input actions)
 
 InputBinding.UIButton and UIModifier were read and written but nothing

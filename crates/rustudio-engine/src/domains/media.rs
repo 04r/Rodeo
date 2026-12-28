@@ -43,6 +43,8 @@ use rustudio_core::doc::Document;
 use rustudio_core::math::Xform;
 use crate::runtime::*;
 
+#[path = "media_default.rs"]
+pub mod default_listener;
 #[path = "media_dsp.rs"]
 pub mod dsp;
 #[path = "media_misc.rs"]
@@ -470,6 +472,8 @@ pub struct Media {
     /// Last `assets::prefetch_rev()` at which pending `Fetch` entries in `sound_loads` / `loudness_loads` were polled.
     sound_prefetch_rev: u64,
     pub misc: misc::MiscState,
+    /// The client's default listener is settled (media_default.rs).
+    default_listener: bool,
     /// Deferred `Wire.Changed("Connected")` events fired on the next audio step (`audio_wires`).
     later_connected: Vec<Ref>,
     /// Deferred `WiringChanged(false)` on the remaining end when one end left the DataModel.
@@ -508,6 +512,7 @@ impl Default for Media {
             loudness_loads: HashMap::new(),
             sound_prefetch_rev: 0,
             misc: Default::default(),
+            default_listener: false,
             later_connected: Vec::new(),
             later_apart: Vec::new(),
         }
@@ -3181,6 +3186,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         return Ok(());
     }
     begin_frame_decodes();
+    default_listener::step(lua)?;
     let edit = world(lua)?.mode == RunMode::Edit;
     if edit {
         // Edit mode does not play place audio or eagerly decode every Sound

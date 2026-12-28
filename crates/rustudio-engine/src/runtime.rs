@@ -17070,6 +17070,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         self.set_collecting(false);
         let started = start_core_script(&self.lua, "StarterScript", Ref::none());
         self.set_collecting(true);
+        if !matches!(started, Ok(Some(_))) {
+            // (then the engine makes the default listener)
+            if let Ok(mut w) = world(&self.lua) {
+                w.core_scripts.scripts.remove(domains::media::default_listener::CORE_SCRIPT);
+            }
+        }
         match started {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err("the data model patch has no StarterScript".into()),

@@ -790,7 +790,11 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         // "GetEngineFeature"
         _ => {
             let feat = name_arg(args, name)?;
-            Ok(MultiValue::from_iter([Value::Boolean(studio_engine_feature(&feat))]))
+            let has = match feat.as_str() {
+                "SoundServiceControlsDefaultListenerLocation" => crate::runtime::domains::media::default_listener::is_core_scripts_job(lua),
+                _ => studio_engine_feature(&feat),
+            };
+            Ok(MultiValue::from_iter([Value::Boolean(has)]))
         }
     }
 }
