@@ -728,6 +728,11 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         });
         self.eframe.window_event(event_loop, id, event);
         if let Some(started) = started {
+            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                if let Ok(app) = app.try_borrow() {
+                    app.complete_frame_watchdog();
+                }
+            }
             crate::present_trace::redraw_end();
             self.redrawn(started);
         }
