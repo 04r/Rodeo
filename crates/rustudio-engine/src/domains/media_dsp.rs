@@ -23,6 +23,8 @@
 
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
+use rustudio_core::mech;
+
 pub const RATE: f32 = 48000.0;
 
 /// Channels × frames.
@@ -899,6 +901,13 @@ impl Reverb {
 }
 
 // --------------------------------------------------------------- generators
+
+/// GlobalWind's share at a height, for a synthesizer that has a position:
+/// stronger the higher it is, as the engine's wind on parts
+/// (world_constraints.rs), and never weaker than GlobalWind (estimate).
+pub fn wind_at_height(y: Option<f32>) -> f32 {
+    y.map_or(1.0, |y| mech::wind_scale_at(y).max(1.0))
+}
 
 /// AudioWindSynthesizer: filtered noise whose loudness and brightness follow
 /// the wind speed (Workspace.GlobalWind); Profile changes the gust pattern.

@@ -73,6 +73,67 @@ fn rms(c: &[f32]) -> f32 {
     (c.iter().map(|s| s * s).sum::<f32>() / c.len().max(1) as f32).sqrt()
 }
 
+/// PositionInstance moves an emitter and a listener for the volume and the
+/// angle curve too, not only for the panning, also when the parent has no
+/// position. GetAudibilityFor keeps reading the parents, as measured.
+#[test]
+fn position_instance_places_emitters_and_listeners() {
+    tests_store_tone("rbxassetid://9900014001", 5.0);
+    let rt = client(
+        r#"
+        here, near, far = at(0, 0, 0), at(0, 0, -8), at(0, 0, -80)
+        ear = node("AudioListener", {}, here)
+        out = node("AudioDeviceOutput")
+        wire(ear, out)
+        em = node("AudioEmitter", {}, node("Folder"))
+        p = node("AudioPlayer", { Asset = "rbxassetid://9900014001", Looping = true })
+        wire(p, em)
+        p:Play()
+        "#,
+    );
+    let mut loud = |code: &str| {
+        run(&rt, code);
+        listen(&rt, 3);
+        listen(&rt, 3).first().map_or(0.0, |c| rms(c))
+    };
+    assert_eq!(loud(""), 0.0, "a Folder has no position");
+    let near = loud("em.PositionType = Enum.EmitterPositionType.Instance em.PositionInstance = near");
+    let far = loud("em.PositionInstance = far");
+    assert!(near > 0.05 && (near / far - 10.0).abs() < 0.3, "8 studs {near}, 80 studs {far}");
+    // The listener goes to where the emitter was near.
+    let moved = loud("ear.PositionType = Enum.ListenerPositionType.Instance ear.PositionInstance = at(0, 0, -72)");
+    assert!((moved / near - 1.0).abs() < 0.02, "{moved} {near}");
+    // Turned away, with a curve that only hears ahead.
+    let behind = loud("far.CFrame = CFrame.new(0, 0, -80) em:SetAngleAttenuation({ [0] = 1, [90] = 0 })");
+    assert!(behind < 1e-4, "{behind}");
+    let ahead = loud("far.CFrame = CFrame.new(0, 0, -80) * CFrame.Angles(0, math.pi, 0)");
+    assert!((ahead / near - 1.0).abs() < 0.02, "{ahead} {near}");
+}
+
+/// A synthesizer up high hears more wind than one on the ground, and one
+/// without a position GlobalWind itself.
+#[test]
+fn a_wind_synthesizer_is_where_its_position_says() {
+    let rt = client(
+        r#"
+        workspace.GlobalWind = Vector3.new(20, 0, 0)
+        out = node("AudioDeviceOutput")
+        wind = node("AudioWindSynthesizer", { Enabled = true, Volume = 1 }, node("Folder"))
+        wire(wind, out)
+        "#,
+    );
+    let mut loud = |code: &str| {
+        run(&rt, code);
+        listen(&rt, 5);
+        rms(&listen(&rt, 30)[0])
+    };
+    let plain = loud("");
+    let ground = loud("wind.PositionType = Enum.AudioPositionType.Instance wind.PositionInstance = at(0, 5, 0)");
+    let high = loud("wind.PositionInstance = at(0, 500, 0)");
+    assert!((ground / plain - 1.0).abs() < 0.3, "{ground} {plain}");
+    assert!(high > ground * 1.8, "{high} {ground}");
+}
+
 /// A Clone of a playing AudioPlayer, alone or inside of something, is silent
 /// until it is played.
 #[test]

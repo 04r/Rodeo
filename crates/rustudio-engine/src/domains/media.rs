@@ -2886,8 +2886,8 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
     Ok(MultiValue::new())
 }
 
-/// World frame an emitter / listener sounds from (PositionType Parent or
-/// Instance → PositionInstance): a part, attachment, camera or model.
+/// World frame an emitter / listener / wind synthesizer is at (PositionType
+/// Parent or Instance → PositionInstance): a part, attachment, camera or model.
 /// `by_parent`: the parent's frame whatever PositionType says, as
 /// GetAudibilityFor reads it (REE audio_attenuation "instance spot next
 /// frame 0.4", "instance nil next frame 0.4").
@@ -2970,33 +2970,32 @@ fn step_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     Ok(f)
 }
 
-/// GetAudibilityFor: emitter distance·angle curves × listener distance·angle
-/// curves (empty listener curves are 1), 0 across interaction groups or
-/// when either has no position.
+/// GetAudibilityFor: [`gain_between`] the frames the audio step holds, the
+/// parents' whatever PositionType says (`step_frame`).
 fn audibility(lua: &Lua, em: Ref, li: Ref) -> mlua::Result<f32> {
-    let (ge, gl) = {
-        let w = world(lua)?;
-        (pstr(w.d(), em, "AudioInteractionGroup"), pstr(w.d(), li, "AudioInteractionGroup"))
-    };
-    if ge != gl {
-        return Ok(0.0);
-    }
     let (Some(fe), Some(fl)) = (step_frame(lua, em)?, step_frame(lua, li)?) else {
         return Ok(0.0);
     };
+    Ok(gain_between(world(lua)?.d(), (em, &fe), (li, &fl)))
+}
+
+/// How loud an emitter is to a listener at these frames: emitter
+/// distance·angle curves × listener distance·angle curves (empty listener
+/// curves are 1), 0 across interaction groups.
+fn gain_between(d: &Document, (em, fe): (Ref, &Xform), (li, fl): (Ref, &Xform)) -> f32 {
+    if pstr(d, em, "AudioInteractionGroup") != pstr(d, li, "AudioInteractionGroup") {
+        return 0.0;
+    }
     let delta = fl.pos - fe.pos;
     let dist = delta.length();
-    let (mode, bounds) = {
-        let w = world(lua)?;
-        (pe(w.d(), em, "DistanceAttenuationMode", 0), prange(w.d(), em, "DistanceAttenuationBounds", (4.0, 10000.0)))
-    };
-    let w = world(lua)?;
-    let curve = |r: Ref, a: bool| curve(w.d(), r, a);
-    let ed = dsp::distance_gain(mode, &curve(em, false), bounds, dist);
-    let ea = { let c = curve(em, true); if c.is_empty() { 1.0 } else { dsp::interp(&c, angle_between(look(&fe), delta)) } };
-    let ld = { let c = curve(li, false); if c.is_empty() { 1.0 } else { dsp::interp(&c, dist) } };
-    let la = { let c = curve(li, true); if c.is_empty() { 1.0 } else { dsp::interp(&c, angle_between(look(&fl), -delta)) } };
-    Ok(ed * ea * ld * la)
+    let mode = pe(d, em, "DistanceAttenuationMode", 0);
+    let bounds = prange(d, em, "DistanceAttenuationBounds", (4.0, 10000.0));
+    // (an empty curve is 1)
+    let at = |r: Ref, angle: bool, x: f32| dsp::interp(&curve(d, r, angle), x);
+    dsp::distance_gain(mode, &curve(d, em, false), bounds, dist)
+        * at(em, true, angle_between(look(fe), delta))
+        * at(li, false, dist)
+        * at(li, true, angle_between(look(fl), -delta))
 }
 
 fn audibility_call(lua: &Lua, this: Ref, class: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -3989,15 +3988,15 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
                 (pb(d, node, "Enabled", true), pf(d, node, "Volume", 1.0), pe(d, node, "Profile", 0))
             };
             if on {
+                let height = frame_cached(ctx, node)?.map(|f| f.pos.y);
                 let speed = {
                     let w = world(lua)?;
                     let d = w.d();
-                    let ws = d.dom.descendants().find(|i| i.class.as_str() == "Workspace").map(|i| i.referent());
-                    match ws.and_then(|ws| d.prop(ws, "GlobalWind")) {
+                    match d.workspace().and_then(|ws| d.prop(ws, "GlobalWind")) {
                         Some(Variant::Vector3(v)) => (v.x * v.x + v.y * v.y + v.z * v.z).sqrt(),
                         _ => 0.0,
                     }
-                };
+                } * dsp::wind_at_height(height);
                 let mut m = media(lua)?;
                 Some(m.wind.entry(node).or_default().render(n, speed, profile, vol))
             } else {
@@ -4095,7 +4094,8 @@ fn frame_cached(ctx: &mut Ctx, r: Ref) -> mlua::Result<Option<Xform>> {
 }
 
 /// What a listener hears: every emitter's input, attenuated
-/// (GetAudibilityFor) and panned to stereo around the listener. A change of
+/// (`gain_between` where both are, PositionType and PositionInstance
+/// included) and panned to stereo around the listener. A change of
 /// gain or pan (the emitter or listener moved) glides across the block, as
 /// Studio's mixer settles a jump within one block instead of stepping
 /// (which clicks on every frame of a moving source).
@@ -4105,14 +4105,14 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
     let mut out: Option<Buf> = None;
     let emitters = ctx.emitters;
     for &em in emitters {
-        let a = audibility(lua, em, li)?;
         let target = match frame_cached(ctx, em)? {
-            Some(fe) if a > 0.0 => {
+            Some(fe) => {
+                let a = gain_between(world(lua)?.d(), (em, &fe), (li, &fl));
                 let local = fl.inverse().apply(fe.pos);
                 let (pl, pr) = dsp::pan(local.x, local.length());
                 (a * pl, a * pr)
             }
-            _ => (0.0, 0.0),
+            None => (0.0, 0.0),
         };
         let from = media(lua)?.pans.get(&(em, li)).copied();
         if target == (0.0, 0.0) && from.is_none_or(|f| f == (0.0, 0.0)) {
