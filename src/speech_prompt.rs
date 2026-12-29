@@ -64,14 +64,7 @@ fn show_with(ctx: &egui::Context, mic_is_asking: bool) {
 /// A place's name on one short line: it comes from the place, and must not
 /// push the question away or reorder it.
 fn shown_name(name: &str) -> String {
-    const MOST: usize = 60;
-    let is_shown = |c: &char| !c.is_control() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    let mut chars = name.chars().filter(is_shown);
-    let mut short: String = chars.by_ref().take(MOST).collect();
-    if chars.next().is_some() {
-        short.push('…');
-    }
-    short
+    speech::shown_name(name)
 }
 
 #[cfg(test)]

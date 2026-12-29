@@ -3405,7 +3405,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             return Ok(());
         }
         let w = world(lua)?;
-        media(lua)?.edit_made.retain(|r| w.d().exists(*r));
+        let mut m = media(lua)?;
+        m.edit_made.retain(|r| w.d().exists(*r));
+        if m.edit_made.is_empty() && !m.nodes.is_empty() {
+            m.nodes = Arc::from([]);
+        }
     }
     let plugin_graph = !media(lua)?.edit_made.is_empty();
     if !edit || plugin_graph {
@@ -3636,7 +3640,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             acoustics::step(lua, &lists, dt)?;
         }
         let _scope = rustudio_core::bench::scope("media_render");
-        render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio, voices_only)?;
+        render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio, voices_only, !edit || plugin_graph)?;
     }
     misc::advance_videos(lua, dt)?;
     // Players advance by exactly what was rendered, so TimePosition, Ended
@@ -3934,7 +3938,17 @@ struct Ctx<'a> {
 /// frames (time it already played as silence, see audio::GraphFeed).
 /// `voices_only`: they play just the voice spoken on this computer.
 #[allow(clippy::too_many_arguments)]
-fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop: usize, device: bool, frame_audio: bool, voices_only: bool) -> mlua::Result<()> {
+fn render(
+    lua: &Lua,
+    nodes: &[(Ref, String)],
+    lists: &NodeLists,
+    n: usize,
+    drop: usize,
+    device: bool,
+    frame_audio: bool,
+    voices_only: bool,
+    edit_ok: bool,
+) -> mlua::Result<()> {
     let client = world(lua)?.side == Side::Client;
     // Writers drain at the graph's rate whether or not anything listens.
     let streams = take_writer_blocks(lua, n)?;
@@ -3948,8 +3962,9 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         if device && frame_audio {
             let mut inter = vec![0.0; (n - drop) * 2];
             misc::mix_video_frames(lua, drop, &mut inter, voices_only)?;
-            let wide = spread(&inter, crate::audio::graph_channels());
-            media(lua)?.feed.output(&wide, voices_only);
+            let channels = crate::audio::graph_channels();
+            let wide = spread(&inter, channels);
+            media(lua)?.feed.output(&wide, channels, voices_only);
         }
         return Ok(());
     }
@@ -3980,12 +3995,13 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         }
     };
     {
-        // Forget pans and effect tails of nodes that are gone.
+        // Forget pans, effects and effect tails of nodes that are gone.
         let w = world(lua)?;
         let d = w.d();
         let mut m = media(lua)?;
         for c in &mut m.carried {
             c.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
+            c.fx.retain(|r, _| d.exists(*r));
             c.fx_tail.retain(|r, _| d.exists(*r));
         }
     }
@@ -4006,7 +4022,8 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         let w = world(lua)?;
         let local = (w.side == Side::Client || !w.has_peer)
             && !w.input.audio_muted
-            && w.play_peer.is_none();
+            && w.play_peer.is_none()
+            && edit_ok;
         (local, local_player(&w))
     };
     // Every AudioDeviceOutput heard here, summed into one block as wide as
@@ -4119,7 +4136,7 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
                 }
             }
         }
-        media(lua)?.feed.output(&inter, voices_only);
+        media(lua)?.feed.output(&inter, wide, voices_only);
     }
     Ok(())
 }

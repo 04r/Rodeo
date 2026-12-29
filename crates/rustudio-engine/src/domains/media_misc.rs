@@ -635,8 +635,11 @@ pub fn prepare_videos(lua: &Lua) -> mlua::Result<bool> {
         let (want, have, failed) = {
             let w = world(lua)?;
             let d = w.d();
-            let Some(i) = d.dom.get_by_ref(*r) else { continue };
             let mut m = misc(lua)?;
+            if !super::sounds_alone(&w, &m, *r) {
+                continue;
+            }
+            let Some(i) = d.dom.get_by_ref(*r) else { continue };
             // Compare the borrowed URI so an unchanged frame never allocates
             // content strings on the mixer path.
             let uri = |key| match i.properties.get(&key) {
@@ -670,6 +673,7 @@ pub fn prepare_videos(lua: &Lua) -> mlua::Result<bool> {
     let w = world(lua)?;
     Ok((w.side == Side::Client || !w.has_peer) && m.misc.videos.iter().any(|(&r, v)| {
         v.playing && v.track.as_ref().is_some_and(|t| t.audio.is_some())
+            && super::sounds_alone(&w, &m, r)
             && w.d().class_of(r).as_deref() == Some("VideoFrame") && super::in_dm(w.d(), r)
     }))
 }
@@ -740,8 +744,9 @@ pub fn mix_video_frames(lua: &Lua, drop: usize, stereo: &mut [f32], voices_only:
     }
     let d = w.d();
     let mut m = misc(lua)?;
+    let edit_ok: Vec<Ref> = m.misc.videos.keys().copied().filter(|&r| super::sounds_alone(&w, &m, r)).collect();
     for (&r, v) in &mut m.misc.videos {
-        if !v.playing || d.class_of(r).as_deref() != Some("VideoFrame") || !super::in_dm(d, r) {
+        if !v.playing || !edit_ok.contains(&r) || d.class_of(r).as_deref() != Some("VideoFrame") || !super::in_dm(d, r) {
             continue;
         }
         let Some(track) = v.track.as_ref() else { continue };

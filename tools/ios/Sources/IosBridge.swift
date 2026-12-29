@@ -1687,14 +1687,18 @@ private final class RustudioIosBridge: NSObject {
         }
     }
 
-    /// The microphone is in use: only then the session records (iOS shows
-    /// its orange dot for a session that does).
-    private var isRecording = false
+    /// Active microphone capture leases: only while > 0 does the session record
+    /// (iOS shows its orange dot for a recording session).
+    private var recordingCount = 0
+    private var isAskingMicPermission = false
+    private let audioSessionLock = NSLock()
 
     private func configureAudioSession() {
+        audioSessionLock.lock()
+        defer { audioSessionLock.unlock() }
         let session = AVAudioSession.sharedInstance()
         lock.lock()
-        let isRecording = self.isRecording
+        let isRecording = self.recordingCount > 0
         lock.unlock()
         if isRecording {
             try? session.setCategory(
@@ -1718,13 +1722,29 @@ private final class RustudioIosBridge: NSObject {
             case .denied:
                 return 2
             default:
-                session.requestRecordPermission { _ in }
+                lock.lock()
+                let shouldAsk = !isAskingMicPermission
+                isAskingMicPermission = true
+                lock.unlock()
+                if shouldAsk {
+                    session.requestRecordPermission { [weak self] _ in
+                        guard let self = self else { return }
+                        self.lock.lock()
+                        self.isAskingMicPermission = false
+                        self.lock.unlock()
+                    }
+                }
                 return 0
             }
         }
         lock.lock()
-        let isChanged = isRecording != on
-        isRecording = on
+        let wasRecording = recordingCount > 0
+        if on {
+            recordingCount += 1
+        } else if recordingCount > 0 {
+            recordingCount -= 1
+        }
+        let isChanged = wasRecording != (recordingCount > 0)
         lock.unlock()
         if isChanged {
             configureAudioSession()

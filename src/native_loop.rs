@@ -552,6 +552,15 @@ impl Shown {
         self.root_prompt_since = None;
     }
 
+    /// Explicit signal that the main window is visible again (focus, unoccluded,
+    /// or direct user input), so on-demand Edit mode doesn't stay stuck hidden.
+    fn show_root(&mut self) {
+        self.root_hidden = false;
+        self.root_prompt_since = None;
+        self.child_redraws.clear();
+        self.child_visible = None;
+    }
+
     /// The main window got a redraw that was asked for at `wanted`.
     fn root_redraw(&mut self, wanted: Option<Instant>, now: Instant) {
         if !self.root_hidden {
@@ -794,6 +803,20 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
                 !app.borrow().ed.game.is_playing()
             })
         });
+        if root
+            && matches!(
+                event,
+                WindowEvent::Focused(true)
+                    | WindowEvent::Occluded(false)
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Touch(..)
+            )
+        {
+            self.shown.show_root();
+        }
         if root && redraw {
             let now = Instant::now();
             self.shown.root_redraw(self.redraw_wanted, now);
@@ -827,6 +850,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             }
         }
         if idle_wheel && !event_loop.exiting() {
+            self.set_root_occluded(event_loop, id, false);
             self.eframe.window_event(event_loop, id, WindowEvent::RedrawRequested);
         }
         if root && (redraw || idle_wheel) {
@@ -956,12 +980,18 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             self.shown.hide_root();
             self.redraw_children(event_loop, now);
         }
-        // Nothing starts frames: no window is visible. (Elsewhere than on
-        // Wayland eframe still runs a minimized window's frames now and then.)
+        // Nothing starts frames: no window is visible. On Wayland, `root_drawn`
+        // tracks genuine main-window redraws (excluding synthetic child frames),
+        // preventing concurrent hidden ticks right after the main window draws.
         let children_until = self.shown.children_draw_until(now);
-        let hidden = self.shown.root_hidden
-            && children_until.is_none()
-            && (self.wayland || app.borrow().last_ui_frame.is_none_or(|l| now >= l + HIDDEN_AFTER));
+        let root_fresh_until = if self.wayland {
+            self.root_drawn
+        } else {
+            app.borrow().last_ui_frame
+        }
+        .map(|l| l + HIDDEN_AFTER)
+        .filter(|&t| t > now);
+        let hidden = self.shown.root_hidden && children_until.is_none() && root_fresh_until.is_none();
         let deadline = app.borrow_mut().tick_between_frames(now, hidden);
         if hidden && app.borrow_mut().hidden_playtest_over() {
             event_loop.exit();
@@ -969,7 +999,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         // (checks again once a stall is long enough to count as hidden)
         let check = if self.shown.root_hidden {
-            children_until
+            children_until.or(root_fresh_until)
         } else {
             self.redraw_wanted.filter(|w| self.root_drawn.is_none_or(|l| l < *w)).map(|w| w + HIDDEN_AFTER)
         };
@@ -1031,8 +1061,9 @@ impl NativeLoop<'_> {
             return;
         }
         self.frame_begins(event_loop);
-        // (eframe runs a minimized main window's frame at once)
-        if self.last_ui_frame() == before {
+        // (eframe runs a minimized main window's frame at once; only Wayland
+        // suppresses hidden root redraws and needs a synthetic occluded frame)
+        if self.wayland && self.last_ui_frame() == before {
             if let Some(root) = self.root_window {
                 self.set_root_occluded(event_loop, root, true);
                 self.eframe.window_event(event_loop, root, WindowEvent::RedrawRequested);
@@ -1703,6 +1734,15 @@ mod tests {
             shown.root_redraw(Some(t + ms(frame * 16 - 15)), t + ms(frame * 16));
         }
         assert!(!shown.root_hidden);
+
+        // Explicit visibility/focus/input clears root_hidden immediately (Edit mode).
+        shown.hide_root();
+        shown.child_redraw(a, t + ms(1000));
+        shown.child_redraw(a, t + ms(1016));
+        assert!(shown.root_hidden);
+        shown.show_root();
+        assert!(!shown.root_hidden);
+        assert_eq!(shown.children_draw_until(t + ms(1020)), None);
     }
 
     #[test]

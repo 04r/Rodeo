@@ -8565,7 +8565,11 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn harness_inject(&mut self, raw: &mut egui::RawInput) {
         let mut input = std::mem::take(&mut self.harness.run.input);
+        let events_before = raw.events.len();
+        let actions_before = input.actions.len();
+        let mut fired_action = false;
         input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), self.harness.run.now(), raw, |name, raw| {
+            fired_action = true;
             if self.plugin_widget_action(&name, raw) {
                 // plugin-widget:PLUGIN/WIDGET:CMD
             } else if self.harness_pointer(&name, raw) {
@@ -8581,6 +8585,9 @@ impl Editor {
                 self.harness.ui_due.push(name);
             }
         });
+        if fired_action || raw.events.len() != events_before || input.actions.len() != actions_before {
+            rustudio_core::speech::agent_ran();
+        }
         self.harness.run.input = input;
     }
 }

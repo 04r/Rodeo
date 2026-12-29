@@ -76,9 +76,14 @@ impl Stream {
         let frame = self.last.replace(now).map_or(0.0, |l| (now - l).as_secs_f64());
         if self.open.is_none() {
             // (0 while the page is still loading what plays it)
-            let id = call("streamOpen", &[]).filter(|id| id.as_f64().is_some_and(|n| n > 0.0));
-            let rate = call("streamRate", &[]).and_then(|r| r.as_f64());
-            self.open = id.zip(rate.map(StreamClock::new));
+            if let Some(id) = call("streamOpen", &[]).filter(|id| id.as_f64().is_some_and(|n| n > 0.0)) {
+                match call("streamRate", &[]).and_then(|r| r.as_f64()).filter(|r| r.is_finite() && *r > 0.0) {
+                    Some(rate) => self.open = Some((id, StreamClock::new(rate))),
+                    None => {
+                        call("streamClose", &[id]);
+                    }
+                }
+            }
         }
         let demand = self.open.as_mut().and_then(|(_, clock)| {
             let now = call("streamTime", &[]).and_then(|t| t.as_f64());
@@ -97,6 +102,9 @@ impl Stream {
             return;
         }
         let at = clock.place(&mut stereo);
+        if stereo.is_empty() {
+            return;
+        }
         call("streamPush", &[id.clone(), at.into(), js_sys::Float32Array::from(stereo.as_slice()).into()]);
     }
 }
@@ -144,7 +152,7 @@ impl GraphFeed {
     }
 
     /// Queues the graph's interleaved 48 kHz stereo (see [`GraphFeed::demand`]).
-    pub fn output(&mut self, stereo: &[f32], _is_own_voice: bool) {
+    pub fn output(&mut self, stereo: &[f32], _channels: usize, _is_own_voice: bool) {
         GRAPH.with_borrow_mut(|g| {
             if g.running {
                 let out = stereo.chunks_exact(2).flat_map(|f| g.master.process([f[0], f[1]])).collect();

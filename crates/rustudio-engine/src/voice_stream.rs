@@ -229,7 +229,11 @@ impl Speaker {
     /// Gives up on the packets before the first one waiting.
     fn skip_gap(&mut self) {
         let (Some(next), Some((&first, opus))) = (self.next, self.waiting.first_key_value()) else { return };
-        for lost in next..first {
+        // Cap concealment across large gaps so crafted sequence jumps cannot
+        // amplify CPU work on listeners' main threads (Playout drops excess
+        // frames anyway).
+        let start = first.saturating_sub(mech::VOICE_CONCEAL_FRAMES as u32).max(next);
+        for lost in start..first {
             let pcm = if lost + 1 == first { self.codec.recover(opus) } else { self.codec.conceal() };
             if let Ok(pcm) = pcm {
                 self.out.push(pcm);
@@ -380,6 +384,20 @@ mod tests {
             loud += usize::from(s.read(FRAME).is_some_and(|b| rms(&b) > 0.1));
         }
         assert!(loud >= 24, "{loud} of 30 frames");
+    }
+
+    #[test]
+    fn large_sequence_gap_caps_concealment_work() {
+        let all = packets(55);
+        let mut s = Speaker::default();
+        s.receive(all[0].clone());
+        // Jump ahead by 50 packets (within VOICE_MAX_GAP_PACKETS) with 3 out-of-order packets.
+        s.receive(all[50].clone());
+        s.receive(all[51].clone());
+        s.receive(all[52].clone());
+        // Only VOICE_CONCEAL_FRAMES + the 3 decoded packets + the initial packet should be queued.
+        let max_expected = (1 + mech::VOICE_CONCEAL_FRAMES as usize + 3) * FRAME;
+        assert!(s.out.queue.len() <= max_expected, "queued {} > {max_expected}", s.out.queue.len());
     }
 
     #[test]

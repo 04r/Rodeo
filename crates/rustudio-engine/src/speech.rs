@@ -256,7 +256,7 @@ mod web {
                 Ok(Arc::new(Spoken { pcm, file }))
             });
             let mut s = service();
-            s.under_way.retain(|(u, _)| *u != speech);
+            s.under_way.retain(|(_, p)| !Arc::ptr_eq(&p.0, &pending.0));
             if let Ok(spoken) = &result {
                 s.keep(speech, spoken.clone());
             }

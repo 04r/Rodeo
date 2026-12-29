@@ -115,6 +115,34 @@ pub fn set_place(place: Place) {
     EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
+/// The playing session ended: nothing more may be asked or sent for it.
+pub fn end_session() {
+    let mut s = state();
+    s.place = None;
+    s.answer = None;
+    s.asking = false;
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// A place's name on one short line: it comes from the place, and must not
+/// push a prompt or settings row away or reorder it.
+pub fn shown_name(name: &str) -> String {
+    const MOST: usize = 60;
+    let is_shown = |c: &char| {
+        !c.is_control()
+            && !matches!(
+                *c,
+                '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            )
+    };
+    let mut chars = name.chars().filter(is_shown);
+    let mut short: String = chars.by_ref().take(MOST).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
 pub fn text_to_speech() -> Result<(), &'static str> {
     if let Some(why) = run_refused() {
         return Err(why);
@@ -187,15 +215,16 @@ fn saved_answer(key: &str) -> Option<bool> {
 pub fn place_answers() -> Vec<(String, String, bool)> {
     saved_answers()
         .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v.get("name")?.as_str()?.to_string(), v.get("allow")?.as_bool()?)))
+        .filter_map(|(k, v)| Some((k.clone(), shown_name(v.get("name")?.as_str()?), v.get("allow")?.as_bool()?)))
         .collect()
 }
 
 /// Changes a remembered answer; None forgets it, so the place asks again.
 pub fn set_place_answer(key: &str, name: &str, allow: Option<bool>) {
     let mut all = saved_answers();
+    let clean = shown_name(name);
     match allow {
-        Some(allow) => all.insert(key.to_string(), json!({"name": name, "allow": allow})),
+        Some(allow) => all.insert(key.to_string(), json!({"name": clean, "allow": allow})),
         None => all.remove(key),
     };
     settings::set(PLACES, (!all.is_empty()).then_some(Value::Object(all)));
@@ -269,5 +298,22 @@ mod tests {
         assert!(agent_controls() && text_to_speech().is_err(), "a new session alone changes nothing");
         person_plays();
         assert!(!agent_controls() && text_to_speech().is_ok());
+
+        // Ending the session invalidates earlier epochs and clears pending prompts.
+        set_place(place(Some("place:3")));
+        ask();
+        let asked = question().unwrap();
+        answer(&asked, Answer::Allow);
+        let Access::Yes(epoch) = speech_to_text() else { panic!("allowed") };
+        assert!(still(epoch));
+        end_session();
+        assert!(!still(epoch), "stop ends in-flight STT");
+        assert!(matches!(speech_to_text(), Access::No(_)));
+        assert_eq!(question(), None);
+
+        // Remembered place names are sanitized against control and BiDi characters.
+        set_place_answer("place:3", "Evil\n\u{202e}Name", Some(true));
+        assert!(place_answers().iter().any(|(k, n, _)| k == "place:3" && n == "EvilName"));
+        set_place_answer("place:3", "EvilName", None);
     }
 }

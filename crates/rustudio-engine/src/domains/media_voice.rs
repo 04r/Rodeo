@@ -202,6 +202,19 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
     if !Arc::ptr_eq(&nodes, &voice(lua)?.nodes) {
         note_nodes(lua, nodes)?;
     }
+    // Prune departed Players even when `media.nodes` did not change (e.g.
+    // default voice mode where players have no AudioDeviceInput nodes).
+    {
+        let mut v = voice(lua)?;
+        if !v.speakers.is_empty() || !v.heard_at.is_empty() || !v.gains.is_empty() || !v.speaking.is_empty() {
+            let w = world(lua)?;
+            let d = w.d();
+            v.speakers.retain(|p, _| d.exists(*p));
+            v.heard_at.retain(|p, _| d.exists(*p));
+            v.gains.retain(|p, _| d.exists(*p));
+            v.speaking.retain(|p| d.exists(*p));
+        }
+    }
     if is_server {
         begin_default(lua)?;
     }

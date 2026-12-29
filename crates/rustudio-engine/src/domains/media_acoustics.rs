@@ -227,6 +227,7 @@ impl Rays<'_> {
             let end = self.cast_at(at, to, wall)?.map_or(to, |again| again - step);
             let out = self.cast_at(end, hit, wall)?.unwrap_or(end);
             let density = rustudio_physics::physics::phys_props(world(self.lua)?.d(), wall).density;
+            let density = if density.is_finite() { density.max(0.0) } else { 0.0 };
             mass += density * hit.distance(out);
         }
         Ok((mass, first))
@@ -490,14 +491,27 @@ fn room_of(walls: &[Option<Wall>], measured: usize) -> (f32, f32) {
         surface += area;
         taken += area * w.takes;
     }
-    if hits == 0.0 {
+    if hits == 0.0 || surface <= 1e-6 {
         return (mech::ACOUSTIC_ROOM_DECAY[0], 0.0);
     }
     let closed = (hits / measured.max(1) as f32).min(1.0);
-    let takes = closed * taken / surface.max(1e-6) + (1.0 - closed) * mech::ACOUSTIC_ROOM_OPEN_TAKES;
+    let takes = (closed * taken / surface + (1.0 - closed) * mech::ACOUSTIC_ROOM_OPEN_TAKES).max(1e-6);
     let [least, most] = mech::ACOUSTIC_ROOM_DECAY;
-    let decay = (mech::ACOUSTIC_ROOM_SECS * volume / surface.max(1e-6) / takes).clamp(least, most);
+    let decay = (mech::ACOUSTIC_ROOM_SECS * volume / surface / takes).clamp(least, most);
     let level = dsp::db(mech::ACOUSTIC_ROOM_WET_DB) * closed * closed * (1.0 - takes).max(0.0).powf(mech::ACOUSTIC_ROOM_TAKES_POWER);
     // (each ear gets half of the sound's power)
     (decay, level * (0.5 / dsp::tail_power(decay)).sqrt())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_of_zero_distance_hits_stays_finite() {
+        let walls = [Some(Wall { far: 0.0, cos: 1.0, takes: 0.2 }); mech::ACOUSTIC_ROOM_RAYS];
+        let (decay, wet) = room_of(&walls, mech::ACOUSTIC_ROOM_RAYS);
+        assert!(decay.is_finite() && wet.is_finite(), "decay={decay} wet={wet}");
+        assert_eq!(wet, 0.0);
+    }
 }

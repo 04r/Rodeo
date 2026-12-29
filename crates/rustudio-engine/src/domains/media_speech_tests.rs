@@ -493,3 +493,24 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
     assert_eq!(game.eval("return stt.Text"), "hello from mic");
     assert_eq!(server.requests().len(), 1);
 }
+
+#[test]
+fn nan_pitch_and_speed_from_document_are_sanitized() {
+    use rbx_dom_weak::types::Variant;
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    let mut doc = Document::new_place();
+    let root = doc.dom.root_ref();
+    let tts = doc.dom.insert(
+        root,
+        InstanceBuilder::new("AudioTextToSpeech")
+            .with_property("Text", "hello")
+            .with_property("Pitch", Variant::Float32(f32::NAN))
+            .with_property("Speed", Variant::Float32(f32::NAN)),
+    );
+    let a = super::wanted(&doc, tts);
+    let b = super::wanted(&doc, tts);
+    assert_eq!(a, b);
+    assert_eq!(a.pitch, 0.0);
+    assert_eq!(a.speed, 1.0);
+}

@@ -1527,7 +1527,11 @@ impl Editor {
     /// The person's press of Play (Studio's Play button), which ends what a
     /// program's calls switched off (rustudio-core's speech.rs).
     pub fn start_run(&mut self, t: RunType) {
-        if self.game.play.is_none() && !self.game.is_play_starting() && self.mcp.idle() {
+        if self.game.play.is_none()
+            && !self.game.is_play_starting()
+            && self.mcp.idle()
+            && self.assistant.idle()
+        {
             rustudio_core::speech::person_plays();
         }
         self.start_session(t);

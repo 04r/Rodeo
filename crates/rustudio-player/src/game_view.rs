@@ -4660,7 +4660,7 @@ impl Game {
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
             let studio = self.play_game_input() && self.studio_tool_active(None);
-            let Game { doc, scene, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
+            let Game { doc, scene, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, client_core_gui_drawn_pass, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
             // (RUSTUDIO_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
@@ -4670,6 +4670,9 @@ impl Game {
             // egui overlays on top of the 3D image every frame, so skipping
             // `gui.draw` on reused frames causes them to flicker at 24 Hz.
             if !env_no_gui() && show_gui {
+                if show_core_gui && play.as_ref().is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client) {
+                    client_core_gui_drawn_pass.set(Some(ctx.cumulative_pass_nr()));
+                }
                 let _g = rustudio_core::bench::scope("gui_draw");
                 gui.topbar_chat = Some(topbar_chat);
                 gui.topbar_inset = topbar_inset;
@@ -7929,7 +7932,7 @@ impl Game {
         let no_gui = env_no_gui();
         let need_first_vf = {
             let _sgui = rustudio_core::bench::scope("client_win_gui");
-            let Game { assets, play, render_state, fixed_dt, show_core_gui, .. } = self;
+            let Game { assets, play, render_state, fixed_dt, show_core_gui, client_core_gui_drawn_pass, .. } = self;
             if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
                 win.gui.world_batches.clear();
                 win.gui.begin_vram_frame();
@@ -7951,6 +7954,9 @@ impl Game {
                 win.gui.topbar_chat = Some(win.chat_on);
                 win.gui.topbar_inset = win.topbar_inset;
                 if !no_gui {
+                    if on_main_window && *show_core_gui {
+                        client_core_gui_drawn_pass.set(Some(ctx.cumulative_pass_nr()));
+                    }
                     let layer = painter.layer_id();
                     let shapes_from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                     win.gui.sync_roots(&mut win.doc);
@@ -8770,7 +8776,7 @@ impl Game {
         //    emote wheel; the open wheel picks with 1–8 (taking them from the
         //    hotbar) and its "/e" chat goes to this Client.
         if menu_here && !on_main_window {
-            self.show_microphone_at(&ctx, rect);
+            self.show_microphone_at(&ctx, rect, !no_gui && self.show_core_gui);
         }
         if native && menu_here {
             self.game_menu(ui, rect);

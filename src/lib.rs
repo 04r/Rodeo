@@ -1506,12 +1506,18 @@ pub fn run() -> eframe::Result<()> {
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(user_settings);
-    // (harness runs that keep a layout are not a person's)
-    if !headless && (harness.plain() || harness.person_playtest()) {
+    // (harness runs and control-socket sessions are not a person's)
+    let controlled = std::env::var_os("RUSTUDIO_CONTROL").is_some();
+    if !headless && !controlled && (harness.plain() || harness.person_playtest()) {
         rustudio_engine::microphone::shared().arm();
     }
     // Roblox's speech services hear from runs a person drives only.
-    if user_settings && !offscreen_run(&argv) && !is_test_run(&argv) && (harness.plain() || harness.person_playtest()) {
+    if user_settings
+        && !controlled
+        && !offscreen_run(&argv)
+        && !is_test_run(&argv)
+        && (harness.plain() || harness.person_playtest())
+    {
         rustudio_core::speech::allow_run();
     }
     if layout_store::enabled(&harness) {

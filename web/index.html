@@ -972,14 +972,19 @@
           if (worklet === "loading") return 0;
           let node = null;
           if (worklet === "ready") {
-            node = new AudioWorkletNode(c, "rsw-stream", { numberOfInputs: 0, outputChannelCount: [2] });
-            node.connect(c.destination);
+            try {
+              node = new AudioWorkletNode(c, "rsw-stream", { numberOfInputs: 0, outputChannelCount: [2] });
+              node.connect(c.destination);
+            } catch {
+              worklet = "none";
+              node = null;
+            }
           }
           streams.set(++lastStream, node);
           return lastStream;
         },
         streamRate() {
-          return ctx.sampleRate;
+          return ctx?.sampleRate;
         },
         // The audio clock in seconds; nothing while it stands still, which it
         // can do for a second after the context says it is running. (It moves
@@ -995,6 +1000,7 @@
         },
         // Interleaved stereo to play from frame `at` of the audio clock.
         streamPush(id, at, data) {
+          if (!data || data.length < 2) return;
           const node = streams.get(id);
           if (node) {
             node.port.postMessage({ at, data }, [data.buffer]);

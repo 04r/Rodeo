@@ -15,10 +15,12 @@ impl Game {
     pub fn show_microphone(&self, ctx: &egui::Context) {
         let screen = ctx.content_rect();
         let view = self.viewport_rect.intersect(screen);
-        self.show_microphone_at(ctx, if view.is_positive() { view } else { screen });
+        let core_gui_here = self.show_core_gui
+            && self.client_core_gui_drawn_pass.get() == Some(ctx.cumulative_pass_nr());
+        self.show_microphone_at(ctx, if view.is_positive() { view } else { screen }, core_gui_here);
     }
 
-    pub(crate) fn show_microphone_at(&self, ctx: &egui::Context, view: egui::Rect) {
+    pub(crate) fn show_microphone_at(&self, ctx: &egui::Context, view: egui::Rect, core_gui_here: bool) {
         let microphone = microphone::shared();
         let status = microphone.status();
         if status.is_asking {
@@ -26,9 +28,11 @@ impl Game {
                 rustudio_settings::set_microphone(is_allowed);
             }
         }
-        // (Roblox's own button does while it is on the screen, but it can't say
-        // what is wrong)
-        if status.is_wanted && (!status.has_button || status.problem.is_some()) {
+        // (Roblox's own button only counts when the Client's CoreGui was
+        // actually rendered on this window this frame, and it can't say what
+        // is wrong.)
+        let roblox_button_visible = status.has_button && core_gui_here;
+        if status.is_wanted && (!roblox_button_visible || status.problem.is_some()) {
             if button(ctx, view, &status) {
                 microphone.set_muted(!status.is_muted);
             }

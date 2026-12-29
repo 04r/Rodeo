@@ -134,7 +134,7 @@ impl Editor {
             // Asset delivery answers for the place being played.
             rustudio_account::session::set_place_context(place);
         }
-        let live_ids = self.live_team_create_ids();
+        let live_ids = self.live_team_create_ids().filter(|&(_, place)| teleport.is_none_or(|to| to == place));
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         // Mobile UI only ever renders a single full-bleed viewport (`mobile_ui.rs`),
         // so enabling multi-window Play there only duplicates Server + Client

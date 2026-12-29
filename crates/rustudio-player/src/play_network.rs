@@ -2544,6 +2544,12 @@ impl Guest {
             let local_host = self.link.is_local().then_some(host);
             let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
             Self::join(game, mirror, player, local_host, avatar)?;
+            if self.client_tag.is_none() {
+                rustudio_core::speech::set_place(rustudio_core::speech::Place {
+                    key: None,
+                    name: game.doc.title.clone(),
+                });
+            }
             if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                 s.client_tag.clone_from(tag);
             }
@@ -2574,6 +2580,12 @@ impl Guest {
             let local_host = self.link.is_local().then_some(host);
             let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
             Self::join(game, mirror, player, local_host, avatar)?;
+            if self.client_tag.is_none() {
+                rustudio_core::speech::set_place(rustudio_core::speech::Place {
+                    key: None,
+                    name: game.doc.title.clone(),
+                });
+            }
             if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                 s.client_tag.clone_from(tag);
             }

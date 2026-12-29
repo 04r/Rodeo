@@ -2271,7 +2271,8 @@ fn speech_places(ui: &mut egui::Ui, w: f32) {
                         if ui.small_button("Forget").on_hover_text("The place asks again").clicked() {
                             speech::set_place_answer(&key, &name, None);
                         }
-                        ui.add(egui::Label::new(&name).truncate()).on_hover_text(&key);
+                        let clean = speech::shown_name(&name);
+                        ui.add(egui::Label::new(&clean).truncate()).on_hover_text(&key);
                     });
                 });
             }

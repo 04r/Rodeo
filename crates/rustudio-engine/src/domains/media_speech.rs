@@ -62,11 +62,13 @@ fn universe(d: &Document) -> i64 {
 pub fn wanted(d: &Document, r: Ref) -> Speech {
     let voice = pstr(d, r, "VoiceId");
     let voice = voice.trim();
+    let pitch = pf(d, r, "Pitch", 0.0);
+    let speed = pf(d, r, "Speed", 1.0);
     Speech {
         text: pstr(d, r, "Text"),
         voice_id: if voice.is_empty() { 1 } else { voice.parse().unwrap_or(-1) },
-        pitch: pf(d, r, "Pitch", 0.0),
-        speed: pf(d, r, "Speed", 1.0),
+        pitch: if pitch.is_finite() { pitch.clamp(-12.0, 12.0) } else { 0.0 },
+        speed: if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 },
         auto_localize: pb(d, r, "AutoLocalize", true),
     }
 }
