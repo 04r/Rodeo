@@ -9834,30 +9834,67 @@ mod parallel_solo_parity_tests {
         microphone
     }
 
-    /// The default voice end to end: each player hears the other and not
-    /// itself, as the server's access list allows, whatever a client sends.
-    #[test]
-    fn two_players_hear_each_other_as_the_server_allows() {
-        use rustudio_engine::{runtime::domains::media::voice, voice_stream::Packet};
-        let new_game = || {
-            let mut game = Game::new(None);
-            game.fixed_dt = Some(1.0 / 60.0);
-            game.keep_game_settings = false;
-            game
-        };
-        let mut host = new_game();
+    fn voice_game() -> Game {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.keep_game_settings = false;
+        game
+    }
+
+    /// The server of a place with the default voice, for two players.
+    fn voice_host() -> Game {
+        let mut host = voice_game();
         host.doc.ensure_services();
         let root = host.doc.dom.root_ref();
         let enabled = rbx_dom_weak::types::Enum::from_u32(2);
         host.doc.dom.insert(root, InstanceBuilder::new("VoiceChatService").with_property("UseAudioApi", enabled));
         host.start_play_multi_hosted(2, &mut (), false, None);
+        host
+    }
+
+    /// Frames of 200 ms move the game's time on by less than that, but the
+    /// players speak in real time: the server still passes everything on.
+    #[test]
+    fn a_slow_server_passes_all_speech_on() {
+        use rustudio_engine::voice_stream::Packet;
+        let mut host = voice_host();
+        for _ in 0..2 {
+            host.add_play_slot(&mut (), true).expect("a slot");
+        }
+        let kb = PlayKeyboard::unfocused();
+        // (the default voice needs a moment to be there)
+        for _ in 0..30 {
+            host.step_play(1.0 / 60.0, &mut (), &kb, false);
+        }
+        let (start, frame) = (Instant::now(), Duration::from_millis(200));
+        let mut heard = Vec::new();
+        for i in 0..20 {
+            host.step_play(frame.as_secs_f32(), &mut (), &kb, false);
+            host.server_front();
+            host.swap_client(1);
+            let said = (i * 10..(i + 1) * 10).map(|seq| Packet { seq, opus: vec![8; 60] }).collect();
+            host.relay_voice(said, start + frame * i);
+            host.swap_client(0);
+            let world = host.play.as_mut().unwrap().client.as_mut().unwrap().world.as_mut().unwrap();
+            heard.extend(world.play_peer.as_mut().unwrap().voice.drain(..).map(|(_, p)| p.seq));
+            host.shown_front();
+        }
+        assert_eq!(heard, (0..200).collect::<Vec<u32>>());
+    }
+
+    /// The default voice end to end: each player hears the other and not
+    /// itself, as the server's access list allows, whatever a client sends.
+    #[test]
+    fn two_players_hear_each_other_as_the_server_allows() {
+        use rustudio_engine::{runtime::domains::media::voice, voice_stream::Packet};
+        let mut host = voice_host();
         let mut peers = Vec::new();
         let mut clients = Vec::new();
         for name in ["Player1", "Player2"] {
             let (peer_link, guest_link) = local_pair();
             let slot = host.add_play_slot(&mut (), true).expect("a slot");
             peers.push(Peer::new_local(host.play.as_ref().unwrap().client_ids[slot], peer_link));
-            clients.push((new_game(), Guest::new_local(guest_link, name.into(), None)));
+            clients.push((voice_game(), Guest::new_local(guest_link, name.into(), None)));
         }
         host.server_front();
         host.play.as_mut().unwrap().showing = Side::Server;

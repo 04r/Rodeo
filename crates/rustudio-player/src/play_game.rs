@@ -1916,7 +1916,7 @@ impl Game {
                 }
             }
         }
-        self.relay_voice(voice);
+        self.relay_voice(voice, rustudio_core::time::Instant::now());
     }
 
     /// The input the viewport queued, before the server's scripts run.
