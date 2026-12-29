@@ -230,6 +230,15 @@ fn local_test_user_response(req: &Request) -> Option<Response> {
     None
 }
 
+/// A request rustudio answered itself, with JSON.
+pub fn answered(status: u16, body: String) -> u64 {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let headers = vec![("content-type".to_string(), "application/json".to_string())];
+    let resp = Response { status, status_message: String::new(), headers, body: body.into_bytes() };
+    done().lock().unwrap().insert(id, Ok(resp));
+    id
+}
+
 /// Starts an internal Studio/CoreScript HTTP request (`HttpService:RequestInternal`,
 /// `HttpRbxApiService`). Uses the signed-in Roblox session (cookie + CSRF) for
 /// `*.roblox.com` URLs when signed in, falling back to unauthenticated HTTP.

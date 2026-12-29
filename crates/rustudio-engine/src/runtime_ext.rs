@@ -3378,6 +3378,8 @@ struct Filter {
     /// RaycastParams.IgnoreWater (and the legacy ignoreWater argument):
     /// rays and shapecasts pass through water terrain.
     ignore_water: bool,
+    /// Passes parts with AudioCanCollide off (`sound_ray`).
+    audible_only: bool,
 }
 
 impl Filter {
@@ -3393,6 +3395,7 @@ impl Filter {
             max_parts: usize::MAX,
             skip_groups: None,
             ignore_water: false,
+            audible_only: false,
         }
     }
 
@@ -3415,6 +3418,9 @@ impl Filter {
 
     #[inline]
     fn passes(&self, d: &Document, r: Ref) -> bool {
+        if self.audible_only && matches!(d.prop(r, "AudioCanCollide"), Some(Variant::Bool(false))) {
+            return false;
+        }
         if let Some(skip) = &self.skip_groups {
             if !skip.is_empty() {
                 thread_local!(static K_CG: rbx_dom_weak::Ustr = rbx_dom_weak::ustr("CollisionGroup"));
@@ -3523,6 +3529,7 @@ fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
             max_parts,
             skip_groups: None,
             ignore_water,
+            audible_only: false,
         },
         group_owned,
     )
@@ -3632,6 +3639,7 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         max_parts: if q.max_parts > 0 { q.max_parts as usize } else { usize::MAX },
         skip_groups: None,
         ignore_water: q.ignore_water,
+        audible_only: false,
     }
 }
 
@@ -3708,6 +3716,7 @@ fn params_filter_with(v: &Value, list: FilterRefs) -> Filter {
         max_parts,
         skip_groups: None,
         ignore_water,
+        audible_only: false,
     }
 }
 
@@ -3720,6 +3729,41 @@ fn cast(
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
     let Some(ws) = world(lua)?.d().workspace() else { return Ok(None) };
     cast_in(lua, ws, origin, dir, filter)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rays cast by `sound_ray`, for its callers' tests.
+    pub(crate) static SOUND_RAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What sound meets first: (part or Terrain, the point, its normal, how far).
+pub(crate) type SoundHit = (Ref, Vec3, Vec3, f32);
+
+/// What sound meets first from `origin` along `dir`. BasePart.AudioCanCollide
+/// decides, not CanCollide or CanQuery; water and what is under `skip` let it
+/// pass.
+pub(crate) fn sound_ray(lua: &Lua, origin: Vec3, dir: Vec3, skip: &[Ref]) -> mlua::Result<Option<SoundHit>> {
+    let list = FilterRefs::from_iter_refs(skip.iter().copied());
+    sound_ray_in(lua, origin, dir, Filter { list, brute_force: true, ..Filter::none() })
+}
+
+/// The same against `wall` alone.
+pub(crate) fn sound_ray_at(lua: &Lua, origin: Vec3, dir: Vec3, wall: Ref) -> mlua::Result<Option<SoundHit>> {
+    let list = FilterRefs::from_iter_refs([wall]);
+    sound_ray_in(lua, origin, dir, Filter { list, include: true, brute_force: true, ..Filter::none() })
+}
+
+/// The same for the walls of a room, which CanCollide decides too.
+pub(crate) fn room_ray(lua: &Lua, origin: Vec3, dir: Vec3, own: Ref) -> mlua::Result<Option<SoundHit>> {
+    let list = FilterRefs::from_iter_refs([own]);
+    sound_ray_in(lua, origin, dir, Filter { list, respect_collide: true, ..Filter::none() })
+}
+
+fn sound_ray_in(lua: &Lua, origin: Vec3, dir: Vec3, filter: Filter) -> mlua::Result<Option<SoundHit>> {
+    #[cfg(test)]
+    SOUND_RAYS.set(SOUND_RAYS.get() + 1);
+    cast(lua, origin, dir, &Filter { ignore_water: true, audible_only: true, ..filter })
 }
 
 /// Closest hit along origin + dir (dir's length is the range) within `root`

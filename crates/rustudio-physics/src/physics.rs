@@ -8947,7 +8947,9 @@ impl Physics {
         let by_collider = &self.by_collider;
         let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
             by_collider.get(&h).is_none_or(|&r| {
-                r != ignore_part && ignore_model.is_none_or(|m| !doc.is_ancestor(m, r))
+                r != ignore_part
+                    && ignore_model.is_none_or(|m| !doc.is_ancestor(m, r))
+                    && !matches!(doc.prop(r, "AudioCanCollide"), Some(Variant::Bool(false)))
             })
         };
         let qp = self.world.query_pipeline_with_filter(

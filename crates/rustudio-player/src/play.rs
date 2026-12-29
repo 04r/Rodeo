@@ -44,6 +44,8 @@ use rustudio_render::scene::f32_of;
 pub(crate) mod network;
 #[path = "play_game.rs"]
 pub mod game;
+#[path = "play_voice.rs"]
+mod voice;
 #[path = "play_drag.rs"]
 mod drag_input;
 #[path = "play_humanoid.rs"]
@@ -2086,6 +2088,23 @@ pub(crate) fn reset_gui_share() {
     sh.saved_quality = None;
 }
 
+/// Whom the person's answer about speech-to-text is for: the place on
+/// Roblox, else the file.
+fn speech_place(doc: &Document, title: String, live_ids: Option<(u64, u64)>) -> rustudio_core::speech::Place {
+    let id = doc
+        .cloud
+        .as_ref()
+        .map(|o| o.place_id)
+        .filter(|&id| id != 0)
+        .or_else(|| live_ids.map(|(_, place)| place));
+    let key = match (id, &doc.path) {
+        (Some(id), _) if id != 0 => Some(format!("place:{id}")),
+        (_, Some(path)) => Some(format!("file:{}", std::path::absolute(path).unwrap_or_else(|_| path.clone()).display())),
+        _ => None,
+    };
+    rustudio_core::speech::Place { key, name: title }
+}
+
 /// The ids a session's DataModel has. A place opened from Roblox plays with
 /// its real ones, as in Studio (an unpublished one keeps 0: runtime_ext's
 /// DataModel defaults).
@@ -3061,6 +3080,7 @@ impl Game {
             }
         }
         set_place_ids(&mut server_doc, live_ids);
+        rustudio_core::speech::set_place(speech_place(&server_doc, base_title.clone(), live_ids));
         rustudio_core::load_trace::mark("play: server DataModel copied");
         let mut defaults = if two && self.default_player_scripts {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {
@@ -3099,6 +3119,11 @@ impl Game {
                         .dom
                         .insert(rrs, InstanceBuilder::new("RemoteFunction").with_name(rf_name));
                 }
+            }
+            // The CoreScripts tell the server through this one that the player
+            // unmuted. (The server learns it from the microphone itself.)
+            if server_doc.find_child(rrs, "SetUserActive").is_none() {
+                server_doc.dom.insert(rrs, InstanceBuilder::new("RemoteEvent").with_name("SetUserActive"));
             }
         }
         let client_ids: Vec<u64> = if multi_client {
@@ -4487,6 +4512,11 @@ impl Game {
             return;
         }
         rustudio_core::load_trace::mark("session: Stop asked");
+        // (BindToClose may take a while: not with the microphone or speech on)
+        rustudio_engine::microphone::shared().end_session();
+        if !self.is_play_worker_game {
+            rustudio_core::speech::end_session();
+        }
         if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
             return self.stop_play_now(host);
         }
@@ -4537,6 +4567,10 @@ impl Game {
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
         rustudio_core::load_trace::mark("session: ending");
+        rustudio_engine::microphone::shared().end_session();
+        if !self.is_play_worker_game {
+            rustudio_core::speech::end_session();
+        }
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {

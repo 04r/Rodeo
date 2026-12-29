@@ -1524,8 +1524,21 @@ impl Editor {
         self.plugin_store.ui.publish = Some(crate::plugin_store::ui::PublishDialog { name, description: String::new(), creator, overwrite: String::new(), rbxm, error: None });
     }
 
-    /// Starts the selected kind of test session (Studio's Play button).
+    /// The person's press of Play (Studio's Play button), which ends what a
+    /// program's calls switched off (rustudio-core's speech.rs).
     pub fn start_run(&mut self, t: RunType) {
+        if self.game.play.is_none()
+            && !self.game.is_play_starting()
+            && self.mcp.idle()
+            && self.assistant.idle()
+        {
+            rustudio_core::speech::person_plays();
+        }
+        self.start_session(t);
+    }
+
+    /// Starts the selected kind of test session.
+    pub(crate) fn start_session(&mut self, t: RunType) {
         use rustudio_engine::runtime::RunMode;
         if self.game.play.is_some() || !t.available() {
             return;

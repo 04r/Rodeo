@@ -67,7 +67,28 @@ ordinary icon. The separate Studio ExplorerIconContent override remains open.
 
 [Standalone playback](../checks/parity/video-frame-audio.md) mixes decoded
 Opus audio with live volume, seek, pause and loop handling. Spatial gains
-are estimates. Windows and browser decoding and browser audio output remain open.
+are estimates. Windows and browser video decoding remain open.
+
+## Audio objects
+
+| Feature | Status |
+|---|---|
+| SoundService.DefaultListenerLocation | **done**: Roblox's CoreScripts make the listener where they are installed; without them the client makes the same AudioListener, Wire and AudioDeviceOutput itself |
+| AudioPlayer Play, Stop, TimePosition and Asset from server scripts | **done**: they reach every client and guest, late joiners included; each side renders its own copy, so sides run a little apart |
+| PositionType and PositionInstance of AudioEmitter and AudioListener | Setting PositionType of an AudioEmitter or AudioListener says in Output that it isn't enabled yet, and they keep the value but stay where their parent is, which matches Studio's observed behaviour. |
+| AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
+| Audio objects a plugin makes in Edit mode | **done**: they sound; the place's own stay silent |
+| Output device | **done**: reopened after a failed start, an unplugged device or a changed default, away from the game thread. Surround devices play every channel of AudioPlayers and stream writers; an AudioListener renders stereo |
+| AudioPlayer:Stop(atTime), GetWaveformAsync | **done**: the stop ends on its frame; the waveform waits for the asset |
+| AudioWindSynthesizer | Its properties work; it makes no sound and logs nothing, which matches Studio's observed behaviour |
+| AudioStreamWriter | **done**, but Space and Write raise "AudioStreamWriter is not enabled" until Roblox's client settings switch EnableRealtimeScriptableAudio on, as observed in Studio 0.751 for Space |
+| AudioSearchParams.Title | kept, but not sent with a search; what Studio does with it was not checked in a running Studio |
+| CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
+| SoundService:GetAudioInstances | **done** (RobloxScriptSecurity): returns live `Audio*` instances in the DataModel |
+| AudioDeviceInput, VoiceChatService.UseAudioApi, EnableDefaultVoice and DefaultDistanceAttenuation | **done** between rustudio players ([Voice chat](VOICE-CHAT.md)). Roblox's own voice servers can't be joined. Open: echo cancellation, the browser version |
+| AudioTextToSpeech, AudioSpeechToText and AssetService:CreateAssetAsync (Audio) | **done** on desktop with a signed-in Roblox account (throttled and backed off; Studio Settings > rustudio > Roblox speech services turns text-to-speech off and lists places allowed to send speech; nothing is sent in automated, offline or MCP runs; not available in the browser). Roblox refuses speech-to-text in an unpublished local place, as it does in Studio. How speech is told from noise is rustudio's own. The silence hold and the 280-character Text window are not documented by Roblox and not measured |
+| Acoustic simulation (SoundService.AcousticSimulationEnabled, OcclusionEnabled, DiffractionEnabled, ReverbEnabled, BasePart.AudioCanCollide) | walls muffle, sound bends around edges and rooms echo, for AudioEmitters heard by AudioListeners. Walls and the way around them follow losses measured in Studio 0.751. A room's level and length are a fit to rooms measured there (mostly within 0.6 dB and 15 %, for the material of its walls); its size is probed from the listener with a few rays, and with several listeners each room is looked at every few frames. OcclusionEnabled, DiffractionEnabled and ReverbEnabled change nothing. On AudioEmitter and AudioListener that matches what was measured in Studio; SoundService's were not switched there |
+| Browser audio (Audio API graph, Sound effects, Ogg/MP3/WAV/FLAC decoding) | **done** ([WEB.md](WEB.md)): decoded in slices on the page's thread and played through an AudioWorklet (or scheduled buffers on insecure pages). Microphone, voice chat and Roblox speech services are not available in the browser |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 

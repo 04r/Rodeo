@@ -15,6 +15,7 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.graphics.Insets;
@@ -90,6 +91,7 @@ public class RustudioActivity extends NativeActivity {
     private static final int REQ_FILE_DIALOG = 41001;
     private static final int REQ_FOLDER_DIALOG = 41002;
     private static final int REQ_SAVE_DIALOG = 41003;
+    private static final int REQ_MICROPHONE = 41004;
     // How a staged export ended: ExportOutcome::from_native (export_outcome.rs).
     private static final int EXPORT_WRITTEN = 0;
     private static final int EXPORT_FAILED = 2;
@@ -2112,6 +2114,35 @@ public class RustudioActivity extends NativeActivity {
             } catch (Exception ignored) {
             }
         });
+    }
+
+    private volatile boolean microphoneAsked = false;
+    private volatile boolean microphoneRefused = false;
+
+    /** RECORD_AUDIO: 0 while the system asks, 1 granted, 2 refused. */
+    public int microphonePermission() {
+        String permission = android.Manifest.permission.RECORD_AUDIO;
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            return 1;
+        }
+        if (microphoneRefused) {
+            return 2;
+        }
+        if (!microphoneAsked) {
+            microphoneAsked = true;
+            runOnUiThread(() -> requestPermissions(new String[] { permission }, REQ_MICROPHONE));
+        }
+        return 0;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == REQ_MICROPHONE) {
+            // (no result: the question was interrupted, so it is asked again)
+            microphoneAsked = results.length > 0;
+            microphoneRefused = results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED;
+        }
     }
 
     public void clipboardSet(String text) {

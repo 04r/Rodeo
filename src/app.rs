@@ -6258,7 +6258,7 @@ impl eframe::App for RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.ed.playtest_close(ctx);
         // eframe can run logic without a UI pass when the root is hidden.
-        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+        if ctx.input(|i| i.viewport().visible() == Some(false)) && !Self::edit_plugins_paused_for_play(&self.ed) {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
             Self::schedule_plugin_repaint(&self.ed, ctx);
         }
@@ -7032,6 +7032,7 @@ impl RustudioApp {
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID) {
             ed.toolbox_harness_tick();
         }
+        crate::speech_prompt::show(&ctx);
         if self.ed.harness.run.no_ui {
             self.no_ui_frame(ui, &ctx, frame_start, dt);
             return;
@@ -7239,6 +7240,7 @@ impl RustudioApp {
             ed.command_palette_ui(&ctx);
             ed.addon_toasts_ui(&ctx);
             ed.user_screenshot_tick(&ctx);
+            ed.game.show_microphone(&ctx);
             rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
             ed.confirm_ui(&ctx);
             ed.autosave_windows(&ctx);
@@ -7716,6 +7718,7 @@ impl RustudioApp {
         ed.command_palette_ui(&ctx);
         ed.addon_toasts_ui(&ctx);
         ed.user_screenshot_tick(&ctx);
+        ed.game.show_microphone(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
         ed.confirm_ui(&ctx);
         ed.autosave_windows(&ctx);
@@ -8389,6 +8392,7 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.device_play_window(ctx);
         ed.user_screenshot_tick(ctx);
+        ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("fullscreen viewport", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
@@ -8456,6 +8460,7 @@ impl RustudioApp {
             ed.plugin_noui_widgets(ctx);
         }
         ed.user_screenshot_tick(ctx);
+        ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
@@ -8560,7 +8565,11 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn harness_inject(&mut self, raw: &mut egui::RawInput) {
         let mut input = std::mem::take(&mut self.harness.run.input);
+        let events_before = raw.events.len();
+        let actions_before = input.actions.len();
+        let mut fired_action = false;
         input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), self.harness.run.now(), raw, |name, raw| {
+            fired_action = true;
             if self.plugin_widget_action(&name, raw) {
                 // plugin-widget:PLUGIN/WIDGET:CMD
             } else if self.harness_pointer(&name, raw) {
@@ -8576,6 +8585,9 @@ impl Editor {
                 self.harness.ui_due.push(name);
             }
         });
+        if fired_action || raw.events.len() != events_before || input.actions.len() != actions_before {
+            rustudio_core::speech::agent_ran();
+        }
         self.harness.run.input = input;
     }
 }

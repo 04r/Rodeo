@@ -1038,12 +1038,16 @@ impl Session {
         Self::download_with(&url, asset_cdn_url, get)
     }
 
+    /// Whether the cookie may go to `url`: a Roblox host over HTTPS, or the
+    /// local mock server for a session that has no real one.
+    pub(crate) fn may_reach(&self, url: &str) -> bool {
+        is_roblox_https_url(url) || (!self.persist && is_loopback_http_url(url))
+    }
+
     /// Auto Setup can return a GLB directly or a signed storage URL.
     /// Only the original API request receives the account's credentials.
     pub fn fetch_auto_setup_result(&self, url: &str) -> Result<(u16, Vec<u8>)> {
-        let allowed_initial =
-            is_roblox_https_url(url) || (!self.persist && is_loopback_http_url(url));
-        if !allowed_initial {
+        if !self.may_reach(url) {
             return Err(Error::new("invalid auto setup result url"));
         }
         Self::download_with(url, auto_setup_url, |url, auth| self.get_bytes_response(url, auth))

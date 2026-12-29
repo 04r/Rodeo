@@ -1760,8 +1760,11 @@ impl Game {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn apply_peer_actions(&mut self, actions: Vec<super::network::wire::GuestAction>) {
         use super::network::wire::GuestAction;
+        let mut voice = Vec::new();
         for action in actions {
             match action {
+                GuestAction::Voice(packet) => voice.push(packet),
+                GuestAction::VoiceActive(is_on) => self.set_speaking(is_on),
                 GuestAction::ClickDetector { det, event } => {
                     if !matches!(
                         event.as_str(),
@@ -1913,6 +1916,7 @@ impl Game {
                 }
             }
         }
+        self.relay_voice(voice);
     }
 
     /// The input the viewport queued, before the server's scripts run.
@@ -4441,6 +4445,7 @@ impl Game {
                 w.input.audio_muted = !audible;
             }
         }
+        self.relay_own_voice();
 
         if self
             .play

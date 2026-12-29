@@ -36,6 +36,10 @@ pub struct Game {
     /// The edit view left parts or terrain for later frames.
     pub(crate) scene_more: bool,
     pub viewport_drawn: bool,
+    /// The egui pass number when a Client viewport last drew CoreGui on the
+    /// main window (used to decide whether Roblox's own top-bar mic button is
+    /// actually visible on screen this frame).
+    pub(crate) client_core_gui_drawn_pass: std::cell::Cell<Option<u64>>,
     pub doc: Document,
     pub cam: Camera,
     pub scene: Scene,
@@ -594,6 +598,7 @@ impl Game {
             loading_at: 0,
             scene_more: false,
             viewport_drawn: false,
+            client_core_gui_drawn_pass: std::cell::Cell::new(None),
             doc: Document::new_place(),
             cam: Camera::default(),
             scene: Scene::default(),
