@@ -25,9 +25,9 @@
 use super::*;
 use super::super::misc::enum_item;
 
-const AVAILABLE: i64 = 2;
+const AVAILABLE: mlua::Integer = 2;
 /// The version of VoiceChatInternal the CoreScripts know all of.
-const API_VERSION: i64 = 10;
+const API_VERSION: mlua::Integer = 10;
 /// CoreScripts told to toggle what they show do it at the next moment events
 /// are delivered, in this time (seconds) at the latest.
 const TOLD_WITHIN_S: f64 = 0.25;
@@ -112,7 +112,7 @@ pub fn is_supported(lua: &Lua) -> bool {
 }
 
 /// AvatarChatService's features: this session's voice, no camera.
-pub fn features(lua: &Lua) -> i64 {
+pub fn features(lua: &Lua) -> mlua::Integer {
     // Enum.AvatarChatServiceFeature: UniverseAudio, PlaceAudio,
     // UserAudioEligible, UserAudio, UserVerifiedForVoice.
     if is_supported(lua) { 1 | 4 | 16 | 32 | 512 } else { 0 }
