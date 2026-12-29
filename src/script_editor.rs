@@ -8365,8 +8365,24 @@ mod tests {
             full.textures_delta.clear();
         };
 
-        // Let first-frame font discovery settle before measuring cache reuse.
+        // Let first-frame font discovery and background local analysis settle
+        // before measuring cache reuse (otherwise `PendingLocalAnalysis` can
+        // land mid-test and clear `cached_galley` with an unchanged hash key).
         draw_frame(&mut app);
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            draw_frame(&mut app);
+            let pending = app
+                .ed
+                .scripts
+                .bufs
+                .get(&script)
+                .is_some_and(|b| b.pending_local.is_some() || b.pending_types.is_some());
+            if !pending || std::time::Instant::now() >= settle_deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         draw_frame(&mut app);
         let (galley_k1, galley_1) = app
             .ed

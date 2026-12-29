@@ -10012,10 +10012,25 @@ pub(crate) mod gizmo_tests {
         let mut events: Vec<_> = finger(egui::TouchPhase::Start, start).into_iter().collect();
         events.extend([egui::Event::PointerMoved(start), button(start, true)]);
         run_frame(ed, 0.1, events);
-        // The long press is timed by the wall clock, the rest by egui's time.
-        std::thread::sleep(std::time::Duration::from_secs_f64(hold));
+        // The long press is timed by the wall clock (380ms), the rest by egui's time.
+        // Anchor `started_at` deterministically instead of racing `thread::sleep`
+        // against slow parallel CI frames.
         if hold > 0.0 {
+            let sync_long_press_clock = |ed: &mut Editor| {
+                if let Some((started_at, _, _)) = &mut ed.mobile_ui.long_press {
+                    let now = rustudio_core::time::Instant::now();
+                    if hold >= 0.38 {
+                        *started_at = now
+                            .checked_sub(std::time::Duration::from_secs_f64(hold))
+                            .unwrap_or(now);
+                    } else {
+                        *started_at = now;
+                    }
+                }
+            };
+            sync_long_press_clock(ed);
             run_frame(ed, 0.1 + hold - 0.01, vec![]);
+            sync_long_press_clock(ed);
             run_frame(ed, 0.1 + hold, vec![]);
         }
         let menu_before = ed.mobile_ui.context_popover.is_some();
