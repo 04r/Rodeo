@@ -889,10 +889,6 @@ impl RustudioApp {
         // the per-frame sync snapped it back a frame later.
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         crate::editor_chrome::configure(egui_ctx);
-        // Ctrl+Q is the game's in a playtest window (egui closes the window on it).
-        if harness.run.playtest_only {
-            egui_ctx.options_mut(|o| o.quit_shortcuts.clear());
-        }
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -3835,17 +3831,18 @@ impl Editor {
 impl Editor {
     /// Returns true when the clip needs first refusal on the default grid key.
     pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        self.sync_shortcut_gate(ctx);
         // Don't fire editor/play shortcuts while the Customize Shortcuts dialog is open.
         if self.plugin_bar.shortcuts.open {
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
+        let gate = self.ui.shortcuts.gate.clone();
+        if gate.is_playtest && ctx.input(|i| i.modifiers.command) {
+            // (the clip editor's own Ctrl shortcuts)
+            crate::anim_editor::shortcuts::block(ctx);
+        }
         // Test controls work even while typing in a script.
-        // While playing, unbind all Ctrl/Cmd shortcuts so game controls (e.g.
-        // Ctrl+WASD, Ctrl+S, Ctrl+C/V/D) don't trigger Studio actions or spam
-        // playtest warnings.
-        let suppress_ctrl = self.game.is_playing();
-        let uses_ctrl = |ks: &egui::KeyboardShortcut| ks.modifiers.command || ks.modifiers.ctrl;
         let global_bindings = self.ui.shortcuts.global_bindings().to_vec();
         let mut fired_global: Option<&'static str> = None;
         ctx.input_mut(|i| {
@@ -3856,7 +3853,7 @@ impl Editor {
                 if action == "exit_viewport_fullscreen" {
                     continue;
                 }
-                if suppress_ctrl && uses_ctrl(&ks) {
+                if !gate.allows(&ks, action) {
                     continue;
                 }
                 if i.consume_shortcut(&ks) {
@@ -3897,7 +3894,7 @@ impl Editor {
                     .filter(|(ks, a)| {
                         matches!(*a, "zoom_in" | "zoom_out" | "zoom_reset")
                             && (ks.modifiers.command || ks.modifiers.ctrl || ks.modifiers.alt)
-                            && !(suppress_ctrl && uses_ctrl(ks))
+                            && gate.allows(ks, a)
                     })
                     .collect();
                 let mut fired_zoom: Option<&'static str> = None;
@@ -3940,7 +3937,8 @@ impl Editor {
         let typing = client
             .and_then(|idx| self.game.play.as_ref()?.client_windows.get(idx))
             .is_some_and(|w| w.gui.focus.is_some());
-        if client_keys && (typing || !(self.game.studio_tool || self.explorer.focused)) {
+        let selects = self.game.studio_tool || self.explorer.focused;
+        if client_keys && typing {
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
@@ -3949,7 +3947,13 @@ impl Editor {
         // most-modifiers-first so custom multi-modifier bindings always win.
         let mut non_global = self.ui.shortcuts.non_global_bindings().to_vec();
         if client_keys {
-            non_global.retain(|(_, a)| matches!(*a, "delete" | "rename"));
+            non_global.retain(|(_, a)| match *a {
+                "delete" | "rename" => selects,
+                a => matches!(a, "undo" | "redo"),
+            });
+            if !selects {
+                crate::anim_editor::shortcuts::block(ctx);
+            }
         }
         let os_copy = self.ui.shortcuts.uses_os_clipboard_event("copy");
         let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
@@ -4002,10 +4006,7 @@ impl Editor {
             let has_key = i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }));
             if has_key {
                 for (&(ks, action), &(is_editor, enabled)) in non_global.iter().zip(dispatch_info.iter()) {
-                    if !enabled {
-                        continue;
-                    }
-                    if suppress_ctrl && uses_ctrl(&ks) {
+                    if !enabled || !gate.allows(&ks, action) {
                         continue;
                     }
                     // Don't pop up menus or toggle overlays (e.g. Alt+S / Alt+W /
@@ -4044,7 +4045,7 @@ impl Editor {
             }
             // egui turns default Ctrl+C/X/V into clipboard events.
             let paste_shift = std::mem::take(&mut self.pending_paste_into);
-            if !suppress_ctrl {
+            if !gate.is_playtest {
                 for ev in &i.events {
                     match ev {
                         egui::Event::Copy if os_copy => triggered_editor.push("copy"),
@@ -4094,7 +4095,7 @@ impl Editor {
                         return;
                     }
                     for (ks, cmd_id) in &addon_bindings {
-                        if suppress_ctrl && uses_ctrl(ks) {
+                        if !gate.allows(ks, cmd_id) {
                             continue;
                         }
                         if i.consume_shortcut(ks) {
@@ -6719,6 +6720,7 @@ impl RustudioApp {
             }
         }
         let ctx = ui.ctx().clone();
+        self.ed.sync_shortcut_gate(&ctx);
         let cur_theme_rev = theme::rev();
         if cur_theme_rev != self.applied_theme_rev {
             theme::apply(&ctx);
