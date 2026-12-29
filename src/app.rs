@@ -8349,6 +8349,7 @@ impl RustudioApp {
     /// GPU surface. The root window is resized by eframe/winit as usual.
     fn fullscreen_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ed = &mut self.ed;
+        ed.ui.viewport_hidden = false;
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
@@ -8388,6 +8389,7 @@ impl RustudioApp {
                     None => ed.immersive_viewport_ui(ui),
                 }
             });
+        ed.draw_edit_fly_pad(ctx);
         ed.fullscreen_hint(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         ed.device_play_window(ctx);
