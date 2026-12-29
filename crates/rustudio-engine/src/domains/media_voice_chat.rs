@@ -92,6 +92,13 @@ impl Chat {
         if self.shown.replace(is_muted) == Some(is_muted) {
             return false;
         }
+        // If we asked CoreScripts to toggle to match `!is_live`, receiving that
+        // target state is the reply to our toggle (even if an unfocused tab took
+        // longer than TOLD_WITHIN_S to run), not a person clicking the button.
+        if self.told_at.is_some() && is_muted == !self.is_live {
+            self.told_at = None;
+            return false;
+        }
         self.told_at.take().is_none_or(|at| time - at > TOLD_WITHIN_S)
     }
 }
@@ -160,7 +167,9 @@ pub(super) fn step(lua: &Lua, me: Ref, now: Now) -> mlua::Result<()> {
         let is_available = now.has_voice && !v.microphone.is_refused();
         let c = &mut v.chat;
         c.is_available = is_available;
-        c.is_live = now.is_live;
+        if std::mem::replace(&mut c.is_live, now.is_live) != now.is_live {
+            c.told_at = None;
+        }
         if now.has_spoken {
             c.spoke_at = Some(time);
         }

@@ -22,7 +22,7 @@
 //! device's callback only writes to a lock-free ring.
 
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
@@ -113,12 +113,23 @@ struct State {
     claim: Option<Claim>,
     /// The Player.UserId of the client that claimed it last.
     speaker: Option<i64>,
-    is_muted: bool,
-    /// The session that `start_muted` was for.
-    muted_session: Option<u64>,
+    /// Clients whose own microphone mute is currently on.
+    muted_users: HashSet<u64>,
+    /// Clients that already applied their initial start-muted state.
+    started_muted: HashSet<u64>,
     /// The client that shows a microphone button of its own, and when it did.
     has_button: Option<(u64, Instant)>,
     capture: Option<Capture>,
+}
+
+impl State {
+    fn is_user_muted(&self, user: u64) -> bool {
+        self.muted_users.contains(&user)
+    }
+
+    fn is_claim_muted(&self) -> bool {
+        self.claim.as_ref().is_some_and(|c| self.is_user_muted(c.user))
+    }
 }
 
 struct Claim {
@@ -204,13 +215,21 @@ impl Microphone {
         s.session += 1;
         s.claim = None;
         s.speaker = None;
+        s.muted_users.clear();
+        s.started_muted.clear();
         self.settle(&mut s);
     }
 
-    /// The indicator's mute.
+    /// The indicator's mute (applies to the client currently claiming the mic).
     pub fn set_muted(&self, on: bool) {
         let mut s = lock(&self.state);
-        s.is_muted = on;
+        if let Some(user) = s.claim.as_ref().map(|c| c.user) {
+            if on {
+                s.muted_users.insert(user);
+            } else {
+                s.muted_users.remove(&user);
+            }
+        }
         self.settle(&mut s);
     }
 
@@ -221,15 +240,16 @@ impl Microphone {
         let permission = (self.permission)();
         let capture = s.capture.as_ref().map(|c| &c.shared);
         let user = s.claim.as_ref().map(|c| c.user);
+        let is_muted = s.is_claim_muted();
         Status {
-            is_asking: is_wanted && permission == Permission::Ask && !s.is_muted,
+            is_asking: is_wanted && permission == Permission::Ask && !is_muted,
             // (muted before it was ever asked for: unmuting asks)
-            is_wanted: is_wanted && (permission == Permission::Allowed || permission == Permission::Ask && s.is_muted),
+            is_wanted: is_wanted && (permission == Permission::Allowed || permission == Permission::Ask && is_muted),
             has_button: s.has_button.is_some_and(|(by, at)| {
                 Some(by) == user && at.elapsed().as_secs_f64() < mech::MICROPHONE_LEASE_S
             }),
             is_open: capture.is_some_and(|c| c.is_open.load(Ordering::Acquire)),
-            is_muted: s.is_muted,
+            is_muted,
             problem: capture.and_then(|c| lock(&c.problem).clone()),
         }
     }
@@ -241,7 +261,7 @@ impl Microphone {
         let claim = s
             .claim
             .as_ref()
-            .filter(|_| s.is_armed && !s.is_muted && (self.permission)() == Permission::Allowed);
+            .filter(|c| s.is_armed && !s.is_user_muted(c.user) && (self.permission)() == Permission::Allowed);
         // (a capture whose lease ran out has stopped by itself)
         let is_kept = match (claim, &s.capture) {
             (Some(claim), Some(c)) => claim.user == c.user && !c.shared.is_stopped.load(Ordering::Acquire),
@@ -394,24 +414,31 @@ impl User {
         let s = lock(&self.microphone.state);
         let is_mine = s.claim.as_ref().is_some_and(|c| c.user == self.id);
         let has_problem = s.capture.as_ref().is_some_and(|c| lock(&c.shared.problem).is_some());
-        s.is_armed && is_mine && !s.is_muted && !has_problem && (self.microphone.permission)() == Permission::Allowed
+        s.is_armed
+            && is_mine
+            && !s.is_user_muted(self.id)
+            && !has_problem
+            && (self.microphone.permission)() == Permission::Allowed
     }
 
     pub fn set_muted(&self, on: bool) {
-        if lock(&self.microphone.state).session == self.session {
-            self.microphone.set_muted(on);
+        let mut s = lock(&self.microphone.state);
+        if s.session == self.session {
+            if on {
+                s.muted_users.insert(self.id);
+            } else {
+                s.muted_users.remove(&self.id);
+            }
+            self.microphone.settle(&mut s);
         }
     }
 
-    /// Mutes it for the start of this session, once: not again when another
-    /// client joins.
+    /// Mutes this client for the start of its session, once.
     pub fn start_muted(&self) {
-        let is_first = {
-            let mut s = lock(&self.microphone.state);
-            s.session == self.session && s.muted_session.replace(self.session) != Some(self.session)
-        };
-        if is_first {
-            self.microphone.set_muted(true);
+        let mut s = lock(&self.microphone.state);
+        if s.session == self.session && s.started_muted.insert(self.id) {
+            s.muted_users.insert(self.id);
+            self.microphone.settle(&mut s);
         }
     }
 
@@ -448,7 +475,12 @@ impl User {
 
 impl Drop for User {
     fn drop(&mut self) {
-        self.release();
+        let mut s = lock(&self.microphone.state);
+        s.muted_users.remove(&self.id);
+        s.started_muted.remove(&self.id);
+        if s.claim.take_if(|c| c.user == self.id).is_some() {
+            self.microphone.settle(&mut s);
+        }
     }
 }
 
@@ -689,6 +721,37 @@ mod tests {
             b.is_open()
         });
         assert!(!a.is_open() && a.take_packets().is_empty());
+    }
+
+    #[test]
+    fn each_client_keeps_its_own_mute_state() {
+        let (mic, fake) = microphone(Permission::Allowed);
+        mic.arm();
+        let (a, b) = (mic.user(), mic.user());
+        a.start_muted();
+        b.start_muted();
+
+        // Client A unmutes and talks.
+        a.set_muted(false);
+        wait("a opens", || {
+            a.claim(1, true);
+            a.is_open()
+        });
+        assert!(a.is_live() && !mic.status().is_muted);
+
+        // Switching focus to Client B keeps Client B muted and closes the mic.
+        a.release();
+        b.claim(2, true);
+        wait("mic closes on muted b", || fake.is_closed());
+        assert!(!b.is_live() && !b.is_open() && mic.status().is_muted);
+
+        // Switching back to Client A remembers that Client A was unmuted.
+        b.release();
+        wait("a reopens", || {
+            a.claim(1, true);
+            a.is_open()
+        });
+        assert!(a.is_live() && !mic.status().is_muted);
     }
 
     #[test]
