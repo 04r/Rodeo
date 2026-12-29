@@ -82,6 +82,7 @@ are estimates. Windows and browser video decoding remain open.
 | AudioPlayer:Stop(atTime), GetWaveformAsync | **done**: the stop ends on its frame; the waveform waits for the asset |
 | AudioWindSynthesizer | Its properties work; it makes no sound and logs nothing, which matches Studio's observed behaviour |
 | AudioStreamWriter | **done**, but Space and Write raise "AudioStreamWriter is not enabled" until Roblox's client settings switch EnableRealtimeScriptableAudio on, as observed in Studio 0.751 for Space |
+| AudioStreamReader | **done**, but Read and Peek raise "AudioStreamReader is not enabled" until the same setting is on; not observed in a running Studio |
 | AudioSearchParams.Title | kept, but not sent with a search; what Studio does with it was not checked in a running Studio |
 | CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
 | SoundService:GetAudioInstances | **done** (RobloxScriptSecurity): returns live `Audio*` instances in the DataModel |
