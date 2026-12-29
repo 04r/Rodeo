@@ -246,9 +246,14 @@ fn execute_upload(mut spec: UploadSpec) -> CreateOutcome {
         UploadPayload::Bytes(b) => b,
         UploadPayload::Speech(speech, universe) => {
             let speech = crate::speech::speak(speech, universe);
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs_f32(rustudio_core::mech::SPEECH_TIMEOUT_S + 10.0);
             let spoken = loop {
                 match speech.get() {
                     Some(answer) => break answer,
+                    None if std::time::Instant::now() >= deadline => {
+                        break Err("timed out waiting for text to speech".into());
+                    }
                     None => std::thread::sleep(std::time::Duration::from_millis(20)),
                 }
             };

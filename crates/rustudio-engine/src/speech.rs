@@ -236,32 +236,69 @@ mod web {
         Duration::from_secs_f32(mech::SPEECH_TIMEOUT_S)
     }
 
+    struct SpeakGuard {
+        pending: Pending<Arc<Spoken>>,
+        done: bool,
+    }
+
+    impl Drop for SpeakGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let mut s = service();
+                s.under_way.retain(|(_, p)| !Arc::ptr_eq(&p.0, &self.pending.0));
+                drop(s);
+                self.pending.set(Err("speech synthesis failed unexpectedly".into()));
+            }
+        }
+    }
+
+    struct TranscribeGuard {
+        pending: Pending<String>,
+        done: bool,
+    }
+
+    impl Drop for TranscribeGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                self.pending.set(Err("speech recognition failed unexpectedly".into()));
+            }
+        }
+    }
+
     pub fn speak(speech: Speech, universe: i64, pending: Pending<Arc<Spoken>>) {
         spawn_io(move || {
-            let answer = session().and_then(|(session, ep)| {
+            let mut guard = SpeakGuard { pending, done: false };
+            let prep = session().and_then(|pair| {
                 // (turned off while it waited)
                 gate::text_to_speech().map_err(|why| Failure::Refused(why.into()))?;
-                api::generate(&session, &ep, &speech, universe, timeout())
+                Ok(pair)
             });
-            let mut s = service();
-            s.speaking.note(&answer, Instant::now());
-            if let Err(Failure::Refused(why)) = &answer {
-                if why != SIGNED_OUT {
-                    s.refused.push((speech.clone(), Instant::now(), why.clone()));
+            let answer = match prep {
+                Ok((session, ep)) => {
+                    let answer = api::generate(&session, &ep, &speech, universe, timeout());
+                    let mut s = service();
+                    s.speaking.note(&answer, Instant::now());
+                    if let Err(Failure::Refused(why)) = &answer {
+                        if why != SIGNED_OUT {
+                            s.refused.push((speech.clone(), Instant::now(), why.clone()));
+                        }
+                    }
+                    answer
                 }
-            }
-            drop(s);
+                Err(local) => Err(local),
+            };
             let result = answer.map_err(|e| e.to_string()).and_then(|file| {
                 let pcm = Arc::new(decode(&file)?);
                 Ok(Arc::new(Spoken { pcm, file }))
             });
             let mut s = service();
-            s.under_way.retain(|(_, p)| !Arc::ptr_eq(&p.0, &pending.0));
+            s.under_way.retain(|(_, p)| !Arc::ptr_eq(&p.0, &guard.pending.0));
             if let Ok(spoken) = &result {
                 s.keep(speech, spoken.clone());
             }
             drop(s);
-            pending.set(result);
+            guard.done = true;
+            guard.pending.set(result);
         });
     }
 
@@ -279,15 +316,24 @@ mod web {
 
     pub fn transcribe(clip: Vec<f32>, universe: i64, epoch: u64, pending: Pending<String>) {
         spawn_io(move || {
-            let answer = crate::opus::to_ogg(&clip).map_err(Failure::Refused).and_then(|file| {
+            let mut guard = TranscribeGuard { pending, done: false };
+            let prep = crate::opus::to_ogg(&clip).map_err(Failure::Refused).and_then(|file| {
                 let (session, ep) = session()?;
                 if !gate::still(epoch) {
                     return Err(Failure::Refused("it is no longer allowed".into()));
                 }
-                api::transcribe(&session, &ep, &file, universe, timeout())
+                Ok((session, ep, file))
             });
-            service().listening.note(&answer, Instant::now());
-            pending.set(answer.map_err(|e| e.to_string()));
+            let answer = match prep {
+                Ok((session, ep, file)) => {
+                    let answer = api::transcribe(&session, &ep, &file, universe, timeout());
+                    service().listening.note(&answer, Instant::now());
+                    answer
+                }
+                Err(local) => Err(local),
+            };
+            guard.done = true;
+            guard.pending.set(answer.map_err(|e| e.to_string()));
         });
     }
 }

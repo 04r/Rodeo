@@ -2226,7 +2226,6 @@ fn drain(
     }
     seat_occupants(client, &created);
     note_server_humanoids(client, &created);
-    playback::copies_arrived(&client.lua, &created);
     // (a `CharacterWrite` belongs to this batch's Character change. Left
     // behind, it would fire CharacterAdded again for the next loaded character.
     // An immediate batch keeps those whose change is still in the queue.)
@@ -2715,6 +2714,9 @@ fn arrive(
         (copy, direct)
     };
     if let Some(c) = copy {
+        // Clear any stale playback state for freshly arrived copies before
+        // parenting hooks or later Prop/Event ops in the same batch run.
+        playback::copies_arrived(&client.lua, &created[first_created..]);
         if attached {
             let _sc = rustudio_core::bench::scope("rep_arr_notify");
             let descendants = created[first_created..].to_vec();
@@ -3499,6 +3501,7 @@ fn apply_parent_op(
                 if let Some(c) = copy {
                     map.link(r, c);
                     created.push(c);
+                    playback::copies_arrived(&client.lua, &[c]);
                     client.apply_parent_replicated(c, cp);
                     crate::runtime::domains::services::note_replicated_service(&client.lua, c);
                 }
@@ -3630,6 +3633,7 @@ fn restore_hidden(
             client.apply_parent(k, Ref::none());
         }
         take_values(server, client, map, sr, cr, sr == r);
+        playback::copies_arrived(&client.lua, &[cr]);
         client.apply_parent_replicated(cr, pc);
         if let Some(si) = server.dom.get_by_ref(sr) {
             stack.extend(

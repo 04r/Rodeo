@@ -1323,7 +1323,10 @@ impl Audio {
                 Some(d) => d,
                 None => decoder(&bytes)?,
             };
-            if let Some(d) = dec.total_duration() {
+            if let Some(frames) = ogg_vorbis_frames(&bytes) {
+                let rate = dec.sample_rate().get().max(1) as f64;
+                let _ = len.secs.set(frames as f64 / rate);
+            } else if let Some(d) = dec.total_duration() {
                 let _ = len.secs.set(d.as_secs_f64());
             }
             // The same stream (decoder, seek, loop wrapper, resampler, effects)
@@ -1374,6 +1377,7 @@ impl Audio {
                     (None, None, None)
                 }
                 Some(mixer) => {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if len.secs.get().is_none() && !len.scanning.swap(true, Ordering::AcqRel) {
                         let (cell, data) = (len.clone(), bytes.clone());
                         let _ = std::thread::Builder::new()

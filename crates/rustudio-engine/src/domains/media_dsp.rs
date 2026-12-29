@@ -900,7 +900,8 @@ impl Reverb {
         let ch = x.len();
         let is_fed = x.iter().flatten().any(|s| s.abs() > SILENT);
         self.pre.chans(1);
-        let rt60 = p.f("DecayTime").max(0.1);
+        let rt60 = p.f("DecayTime");
+        let rt60 = if rt60.is_finite() { rt60.clamp(0.1, 20.0) } else { 1.5 };
         let ratio = p.f("DecayRatio").clamp(0.1, 1.0);
         let density = p.f("Density").clamp(0.1, 1.0);
         let diffusion = p.f("Diffusion").clamp(0.1, 1.0);

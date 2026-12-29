@@ -3,8 +3,12 @@
 //! becomes the default. Runs on a thread of its own, so the game never waits
 //! for a device.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+#[cfg(any(test, target_os = "android"))]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+#[cfg(any(test, target_os = "android"))]
+use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
@@ -115,17 +119,19 @@ impl Devices for SystemDevices {
             }
         };
         let open = |b: DeviceSinkBuilder| b.with_error_callback(on_error.clone());
-        // The default device as it is, else any other in a format it takes
-        // (as rodio's open_default_sink).
-        let opened = DeviceSinkBuilder::from_default_device().and_then(|b| open(b).open_stream()).or_else(|first| {
-            let others = cpal::default_host().output_devices().map_err(|_| ());
-            others
-                .into_iter()
-                .flatten()
-                .filter(|d| d.description().is_ok_and(|d| d.driver().is_some_and(|name| name != "null")))
-                .find_map(|d| open(DeviceSinkBuilder::from_device(d).ok()?).open_sink_or_fallback().ok())
-                .ok_or(first)
-        });
+        // The default device (with fallback stream configs), else any other
+        // non-null device in a format it takes (as rodio's open_default_sink).
+        let opened = DeviceSinkBuilder::from_default_device()
+            .and_then(|b| open(b).open_sink_or_fallback())
+            .or_else(|first| {
+                let others = cpal::default_host().output_devices().map_err(|_| ());
+                others
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| d.description().map_or(true, |d| d.driver() != Some("null")))
+                    .find_map(|d| open(DeviceSinkBuilder::from_device(d).ok()?).open_sink_or_fallback().ok())
+                    .ok_or(first)
+            });
         let mut sink = opened.map_err(|e| e.to_string())?;
         sink.log_on_drop(false);
         Ok(sink)
@@ -145,25 +151,49 @@ pub fn spawn_mixer(news: Sender<DeviceNews>, held: Receiver<()>) -> Result<Optio
     // races an active callback on Play/Stop or place teardown. One
     // process-wide sink stays open there; dropping an `Audio` still drops
     // all its `Player`s and buses.
-    static KEPT: Mutex<Option<Mixer>> = Mutex::new(None);
-    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(mixer) = kept().clone() {
-        return Ok(Some(mixer));
+    #[cfg(target_os = "android")]
+    {
+        let _ = held;
+        static ANDROID: Mutex<(Option<Mixer>, bool, Vec<Sender<DeviceNews>>)> =
+            Mutex::new((None, false, Vec::new()));
+        let mut g = ANDROID.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mixer) = g.0.clone() {
+            return Ok(Some(mixer));
+        }
+        g.2.push(news);
+        if g.1 {
+            return Ok(None);
+        }
+        g.1 = true;
+        drop(g);
+        let run = move || {
+            let (_forever, never) = mpsc::channel::<()>();
+            keep_open(SystemDevices, &never, Pace::default(), |s| {
+                let mixer = s.map(|sink| sink.mixer().clone());
+                let mut g = ANDROID.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(m) = &mixer {
+                    g.0 = Some(m.clone());
+                }
+                g.2.retain(|tx| tx.send(mixer.clone()).is_ok());
+            });
+        };
+        let thread = std::thread::Builder::new().name("rustudio-audio".into()).spawn(run);
+        if let Err(e) = thread {
+            ANDROID.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
+            return Err(format!("cannot start audio thread: {e}"));
+        }
+        return Ok(None);
     }
-    let run = move || {
-        // (nothing stops the thread of a sink that is kept)
-        let (_forever, never) = mpsc::channel::<()>();
-        let stop = if cfg!(target_os = "android") { &never } else { &held };
-        keep_open(SystemDevices, stop, Pace::default(), |s| {
-            let mixer = s.map(|sink| sink.mixer().clone());
-            if let (true, Ok(m)) = (cfg!(target_os = "android"), &mixer) {
-                *kept() = Some(m.clone());
-            }
-            let _ = news.send(mixer);
-        });
-    };
-    let thread = std::thread::Builder::new().name("rustudio-audio".into()).spawn(run);
-    thread.map(|_| None).map_err(|e| format!("cannot start audio thread: {e}"))
+    #[cfg(not(target_os = "android"))]
+    {
+        let run = move || {
+            keep_open(SystemDevices, &held, Pace::default(), |s| {
+                let _ = news.send(s.map(|sink| sink.mixer().clone()));
+            });
+        };
+        let thread = std::thread::Builder::new().name("rustudio-audio".into()).spawn(run);
+        thread.map(|_| None).map_err(|e| format!("cannot start audio thread: {e}"))
+    }
 }
 
 #[cfg(test)]

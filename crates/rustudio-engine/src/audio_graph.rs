@@ -45,6 +45,9 @@ struct Queue {
 #[derive(Default)]
 struct Feed {
     q: Mutex<Queue>,
+    /// Whole frames currently queued for the active device channel count
+    /// (mirrored under `q` so the audio callback avoids extra lock passes).
+    queued_frames: AtomicUsize,
     /// Frames the device took from the empty queue since the last demand.
     starved: AtomicU64,
     /// The game has fed the queue since it opened (startup silence isn't a stall).
@@ -245,6 +248,7 @@ impl GraphDevice {
             if let Ok(mut q) = feed.q.lock() {
                 q.samples.clear();
                 q.channels = channels;
+                feed.queued_frames.store(0, Ordering::Release);
             }
         }
     }
@@ -275,6 +279,7 @@ impl GraphDevice {
             let n = drop_samples.min(q.samples.len());
             q.samples.drain(..n);
         }
+        feed.queued_frames.store(q.samples.len() / channels, Ordering::Release);
     }
 
     /// The device is gone: the graph runs on game time until the next one,
@@ -287,6 +292,7 @@ impl GraphDevice {
             if let Ok(mut q) = feed.q.lock() {
                 q.samples.clear();
                 q.channels = 0;
+                feed.queued_frames.store(0, Ordering::Release);
             }
         }
     }
@@ -294,15 +300,26 @@ impl GraphDevice {
     /// The next frames of all queues (one of the voices': `loudest`) summed
     /// into `out`, at most `most`: a frame of silence when all are empty.
     fn take(&self, most: usize, ch: usize, loudest: &mut Loudest, out: &mut Vec<f32>) {
-        let queued = |f: &Feed| f.q.lock().map_or(0, |q| if q.channels == ch { q.samples.len() / ch } else { 0 });
         let mut feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
-        let frames = feeds.iter().map(|f| queued(f)).max().unwrap_or(0).clamp(1, most);
+        let frames = feeds
+            .iter()
+            .map(|f| f.queued_frames.load(Ordering::Acquire))
+            .max()
+            .unwrap_or(0)
+            .clamp(1, most);
         out.clear();
         out.resize(frames * ch, 0.0);
         for feed in feeds.iter() {
             let Ok(mut q) = feed.q.lock() else { continue };
-            let has = if q.channels == ch { (q.samples.len() / ch).min(frames) } else { 0 };
+            let (has, left) = if q.channels == ch {
+                let avail = q.samples.len() / ch;
+                let take = avail.min(frames);
+                (take, avail - take)
+            } else {
+                (0, 0)
+            };
             let block = q.samples.drain(..has * ch);
+            feed.queued_frames.store(left, Ordering::Release);
             if feed.is_own_voice.load(Ordering::Relaxed) {
                 loudest.hear(Arc::as_ptr(feed) as usize, block);
             } else {
@@ -314,7 +331,7 @@ impl GraphDevice {
         }
         loudest.play(out, ch);
         // (a session that ended still plays what it had queued)
-        feeds.retain(|f| Arc::strong_count(f) > 1 || queued(f) > 0);
+        feeds.retain(|f| Arc::strong_count(f) > 1 || f.queued_frames.load(Ordering::Acquire) > 0);
     }
 }
 
@@ -477,6 +494,7 @@ mod tests {
                     channels,
                     samples: (0..channels * 300).map(|i| (i % channels) as f32 / 10.0).collect(),
                 }),
+                queued_frames: AtomicUsize::new(300),
                 ..Default::default()
             });
             let dev = Arc::new(GraphDevice {
@@ -527,6 +545,7 @@ mod tests {
         let feed = |level: f32, frames: usize| {
             Arc::new(Feed {
                 q: Mutex::new(Queue { channels: 2, samples: vec![level; frames * 2].into() }),
+                queued_frames: AtomicUsize::new(frames),
                 ..Default::default()
             })
         };
@@ -553,6 +572,7 @@ mod tests {
             let q = (0..14400).flat_map(|i| [tone(i) * gain(i); 2]).collect();
             Arc::new(Feed {
                 q: Mutex::new(Queue { channels: 2, samples: q }),
+                queued_frames: AtomicUsize::new(14400),
                 is_own_voice: is_own_voice.into(),
                 ..Default::default()
             })

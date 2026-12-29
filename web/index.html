@@ -881,12 +881,21 @@
           if (v) {
             v.gen += 1;
             v.playing = false;
+            const src = v.src;
             const nodes = [v.gainNode, v.panNode].filter(Boolean);
-            const disconnect = () => { for (const n of nodes) { try { n.disconnect(); } catch {} } };
-            if (after > 0 && v.src) {
-              v.src.onended = disconnect;
-              v.src.stop(ctx.currentTime + after);
+            const disconnect = () => {
+              if (src) { try { src.disconnect(); } catch {} }
+              for (const n of nodes) { try { n.disconnect(); } catch {} }
+            };
+            if (after > 0 && src) {
+              src.onended = disconnect;
               v.src = null;
+              try {
+                src.stop(ctx.currentTime + after);
+              } catch {
+                try { src.stop(); } catch {}
+                disconnect();
+              }
             } else {
               stopNode(v);
               disconnect();

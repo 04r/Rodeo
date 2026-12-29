@@ -380,7 +380,9 @@ fn set_active(lua: &Lua, inputs: &[Ref], active: impl Fn(Ref) -> Option<bool>) -
         let change = {
             let w = world(lua)?;
             let d = w.d();
-            let want = pref(d, i, "Player").and_then(&active);
+            let want = pref(d, i, "Player")
+                .and_then(&active)
+                .map(|on| on && in_dm(d, i) && !pb(d, i, "Muted", false));
             want.filter(|on| d.exists(i) && *on != pb(d, i, "Active", false))
         };
         if let Some(on) = change {

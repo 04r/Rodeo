@@ -1951,7 +1951,10 @@ pub fn text_to_speech() -> bool {
 /// yes comes from the person alone (speech.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn speech_to_text() -> bool {
-    let off = |v: &str| matches!(v.trim(), "off" | "0" | "false");
+    let off = |v: &str| {
+        let s = v.trim();
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+    };
     !env("RUSTUDIO_SPEECH_TO_TEXT").is_some_and(|v| off(&v)) && !saved("speech_to_text").is_some_and(|v| v.as_str().is_some_and(off))
 }
 
