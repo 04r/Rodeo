@@ -9,6 +9,7 @@
 
 pub mod claude;
 mod run;
+mod servers;
 mod ui;
 pub mod worker;
 
@@ -252,6 +253,10 @@ pub struct Crew {
     sign_in: Option<Child>,
     /// The chosen model (ui::MODELS).
     model: usize,
+    /// The person's own servers, and the names of those they let the crew use.
+    /// None: not looked up yet.
+    servers: Option<Vec<servers::Server>>,
+    chosen: Vec<String>,
     input: String,
     feedback: String,
     notice: Option<String>,
@@ -321,6 +326,16 @@ impl Crew {
         });
     }
 
+    /// Looks up the person's servers and which of them they turned on.
+    fn read_servers(&mut self) {
+        self.servers = Some(servers::find());
+        self.chosen = servers::chosen();
+    }
+
+    fn servers_in_use(&self) -> Vec<servers::Server> {
+        self.servers.iter().flatten().filter(|s| self.chosen.contains(&s.name)).cloned().collect()
+    }
+
     fn selected(&mut self) -> Option<&mut Task> {
         let id = self.selected?;
         self.tasks.iter_mut().find(|t| t.id == id)
@@ -329,6 +344,7 @@ impl Crew {
     /// Starts what waits, as far as there is room.
     fn start_queued(&mut self, ctx: &egui::Context) {
         let mut room = AT_ONCE.saturating_sub(self.tasks.iter().filter(|t| t.stage.working()).count());
+        let servers = self.servers_in_use();
         let model = ui::MODELS[self.model.min(ui::MODELS.len() - 1)].1;
         for t in self.tasks.iter_mut().filter(|t| t.stage == Stage::Queued) {
             if room == 0 {
@@ -355,6 +371,7 @@ impl Crew {
                 dir: t.dir.clone(),
                 request: t.request.clone(),
                 graphics: self.graphics.clone(),
+                servers: servers.clone(),
             };
             if let Err(e) = runner.spawn(job) {
                 t.stage = Stage::Failed(e.to_string());

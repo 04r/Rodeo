@@ -1,6 +1,7 @@
 //! Runs the person's own Claude Code (`claude -p`) as an agent. It gets no
 //! tools of its own (no shell, no files, no web) and none of the person's
-//! settings or servers: only the agent editor's tools it is given.
+//! settings: only the agent editor's tools it is given, and the servers the
+//! person turned on for the crew (servers.rs).
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,8 @@ pub struct Ask<'a> {
     pub prompt: &'a str,
     pub system: &'a str,
     pub tools: &'a [&'a str],
+    /// Servers of the person's, in `mcp` too, with all their tools.
+    pub servers: &'a [super::servers::Server],
     /// The answer as JSON of this shape.
     pub schema: Option<&'a str>,
     /// Continue this conversation.
@@ -151,7 +154,7 @@ pub fn run(exe: &Path, ask: &Ask, cancel: &Cancel, said: &mut dyn FnMut(Said)) -
     let err = std::fs::File::create(&err_file).map_err(|e| other(e.to_string()))?;
     // (StructuredOutput is how it hands in an answer of a given shape)
     let answer = ask.schema.map(|_| ANSWER.to_string());
-    let allowed: Vec<String> = ask.tools.iter().map(|t| format!("mcp__{SERVER}__{t}")).chain(answer).collect();
+    let allowed: Vec<String> = ask.tools.iter().map(|t| format!("mcp__{SERVER}__{t}")).chain(ask.servers.iter().map(|s| format!("mcp__{}", s.name))).chain(answer).collect();
     let hidden: Vec<String> = super::worker::AGENT_TOOLS.iter().filter(|t| !ask.tools.contains(t)).map(|t| format!("mcp__{SERVER}__{t}")).collect();
     let mut cmd = command(exe);
     cmd.current_dir(ask.dir)
@@ -167,7 +170,9 @@ pub fn run(exe: &Path, ask: &Ask, cancel: &Cancel, said: &mut dyn FnMut(Said)) -
         .arg("--disallowedTools")
         .arg(hidden.join(","))
         // (every tool listed at once: there is no tool search without tools)
-        .env("ENABLE_TOOL_SEARCH", "false");
+        .env("ENABLE_TOOL_SEARCH", "false")
+        // (a server may have to unpack itself first)
+        .env("MCP_TIMEOUT", "60000");
     if let Some(s) = ask.schema {
         cmd.args(["--json-schema", s]);
     }
@@ -214,6 +219,16 @@ fn read_event(v: &J, said: &mut dyn FnMut(Said)) -> Option<Result<Answer, Fail>>
     let text = |v: &J, k: &str| v.get(k).and_then(|s| s.as_str()).unwrap_or_default().to_string();
     let parts = || v.pointer("/message/content").and_then(|c| c.as_array()).into_iter().flatten();
     match v.get("type").and_then(|t| t.as_str())? {
+        "system" if text(v, "subtype") == "init" => {
+            for s in v.get("mcp_servers").and_then(|s| s.as_array()).into_iter().flatten() {
+                match text(s, "status").as_str() {
+                    "failed" => said(Said::ToolFailed(format!("{} didn't start", text(s, "name")))),
+                    "needs-auth" => said(Said::ToolFailed(format!("{} needs you to sign in to it in Claude Code first", text(s, "name")))),
+                    _ => {}
+                }
+            }
+            None
+        }
         "assistant" => {
             for p in parts() {
                 match p.get("type").and_then(|t| t.as_str()) {
@@ -265,7 +280,7 @@ mod tests {
     fn reads_what_it_says_and_does() {
         let mut all = Vec::new();
         let mut said = |s| all.push(s);
-        assert!(read_event(&json!({ "type": "system", "subtype": "init", "session_id": "s" }), &mut said).is_none());
+        assert!(read_event(&json!({ "type": "system", "subtype": "init", "session_id": "s", "mcp_servers": [{ "name": "studio", "status": "connected" }, { "name": "Blender", "status": "failed" }] }), &mut said).is_none());
         let a = json!({ "type": "assistant", "message": { "content": [
             { "type": "text", "text": "Looking" },
             { "type": "tool_use", "name": "mcp__studio__get_tree", "input": { "path": "Workspace" } } ] } });
@@ -275,7 +290,7 @@ mod tests {
         let r = json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok {\"a\": 1}", "session_id": "s1", "total_cost_usd": 0.25 });
         let end = read_event(&r, &mut said).unwrap().unwrap();
         assert_eq!(end, Answer { text: "ok {\"a\": 1}".into(), json: Some(json!({ "a": 1 })), session: "s1".into(), cost: 0.25 });
-        assert_eq!(all, [Said::Text("Looking".into()), Said::Tool("get_tree".into(), json!({ "path": "Workspace" })), Said::ToolFailed("no such path".into())]);
+        assert_eq!(all, [Said::ToolFailed("Blender didn't start".into()), Said::Text("Looking".into()), Said::Tool("get_tree".into(), json!({ "path": "Workspace" })), Said::ToolFailed("no such path".into())]);
     }
 
     #[test]

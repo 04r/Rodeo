@@ -37,6 +37,12 @@ The agents get tools for their copy of the place and nothing else: no shell, no 
 the same time. Tasks end when you close the editor, and work you haven't added by then is gone. Live Team Create
 sessions aren't supported yet.
 
+**Your own MCP servers.** The **Tools** menu beside the text box lists the servers set up in Claude Code and the Claude
+desktop app on your computer, Blender for example. All are off until you turn one on. The builder and the scripter can then
+use it, and bring the models, pictures and sounds it makes into the place. Such a server works in your real program, not in
+a copy, and can do whatever it allows, so turn on only what you trust. For Blender, open Blender with its MCP add-on first.
+Imported models are saved with a local place file. Before you publish to Roblox, upload them under **Asset Manager > Local Assets**.
+
 How it is built: `src/crew` and `crates/rustudio-core/src/merge.rs`.
 
 ## What this fork changes

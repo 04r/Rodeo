@@ -9,11 +9,26 @@ use rustudio_engine::{theme, ti};
 
 use super::claude::Status;
 use super::run::LineKind;
+use super::servers;
 use super::{Act, Column, Crew, Stage, Task};
 use crate::app::Editor;
 
-/// The model choices: label and what Claude Code calls it.
-pub(super) const MODELS: [(&str, Option<&str>); 4] = [("Default model", None), ("Opus", Some("opus")), ("Sonnet", Some("sonnet")), ("Haiku", Some("haiku"))];
+/// The model choices: label and what Claude Code calls it. Exact versions,
+/// since a name like "opus" means whatever the installed Claude Code thinks
+/// is newest (2.1.309: Opus 5.5). Each one answered on 2027-01-01.
+pub(super) const MODELS: [(&str, Option<&str>); 11] = [
+    ("Default model", None),
+    ("Fable 5.2", Some("claude-fable-5-2")),
+    ("Fable 5.1", Some("claude-fable-5-1")),
+    ("Fable 5", Some("claude-fable-5")),
+    ("Opus 5.6", Some("claude-opus-5-6")),
+    ("Opus 5.5", Some("claude-opus-5-5")),
+    ("Opus 5", Some("claude-opus-5")),
+    ("Sonnet 5.6", Some("claude-sonnet-5-6")),
+    ("Sonnet 5.5", Some("claude-sonnet-5-5")),
+    ("Sonnet 5", Some("claude-sonnet-5")),
+    ("Haiku 5.5", Some("claude-haiku-5-5")),
+];
 
 const COLUMNS: [(Column, &str); 5] =
     [(Column::Planned, "Planned"), (Column::Building, "Building"), (Column::Checking, "Checking"), (Column::NeedsYou, "Needs you"), (Column::Done, "Done")];
@@ -88,6 +103,9 @@ impl Editor {
         if self.crew.status == Status::Unknown {
             self.crew.check_claude(ui.ctx());
         }
+        if self.crew.servers.is_none() {
+            self.crew.read_servers();
+        }
         let cannot = self.crew_cannot_start();
         let mut act = None;
         ui.scope_builder(UiBuilder::new().max_rect(full.shrink2(Vec2::new(10.0, 8.0))), |ui| {
@@ -128,7 +146,7 @@ fn composer(ui: &mut Ui, crew: &mut Crew, cannot: Option<&str>, act: &mut Option
     let ready = cannot.is_none() && !crew.input.trim().is_empty() && !matches!(crew.status, Status::Missing | Status::SignedOut);
     let mut go = false;
     ui.horizontal(|ui| {
-        let tail = 210.0;
+        let tail = 276.0;
         let edit = TextEdit::multiline(&mut crew.input)
             .id(egui::Id::new("crew input"))
             .hint_text("What should the crew make or change?")
@@ -142,11 +160,12 @@ fn composer(ui: &mut Ui, crew: &mut Crew, cannot: Option<&str>, act: &mut Option
             r.request_focus();
         }
         go |= r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-        egui::ComboBox::from_id_salt("crew model").width(112.0).selected_text(MODELS[crew.model.min(MODELS.len() - 1)].0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("crew model").width(112.0).height(320.0).selected_text(MODELS[crew.model.min(MODELS.len() - 1)].0).show_ui(ui, |ui| {
             for (i, (label, _)) in MODELS.iter().enumerate() {
                 ui.selectable_value(&mut crew.model, i, *label);
             }
         });
+        own_tools(ui, crew);
         ui.add_enabled_ui(ready, |ui| {
             let r = ui.scope(|ui| primary(ui, "Make a plan"));
             go |= r.inner;
@@ -160,6 +179,40 @@ fn composer(ui: &mut Ui, crew: &mut Crew, cannot: Option<&str>, act: &mut Option
     }
     if let Some(n) = crew.notice.as_deref().or(cannot) {
         ui.label(RichText::new(n).color(theme::warn()));
+    }
+}
+
+/// The menu of the person's own MCP servers that the crew may use.
+fn own_tools(ui: &mut Ui, crew: &mut Crew) {
+    let on = crew.servers_in_use().len();
+    let label = if on == 0 { "Tools".to_string() } else { format!("Tools ({on})") };
+    let button = egui::Button::new(label).min_size(Vec2::new(0.0, 26.0));
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (r, _) = egui::containers::menu::MenuButton::from_button(button).config(config).ui(ui, |ui| {
+        ui.set_width(260.0);
+        let mut names: Vec<String> = crew.servers.iter().flatten().map(|s| s.name.clone()).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        if names.is_empty() {
+            dim(ui, "No MCP servers found. Add one to Claude Code or the Claude desktop app and it shows up here.");
+            return;
+        }
+        ui.label(RichText::new("Your MCP servers").strong().color(theme::text()));
+        dim(ui, "The crew uses the ones you turn on. They work in your real programs, not in a copy, and can do everything the server allows.");
+        ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for n in names {
+                let mut on = crew.chosen.contains(&n);
+                if ui.checkbox(&mut on, n.as_str()).changed() {
+                    crew.chosen.retain(|c| *c != n);
+                    if on {
+                        crew.chosen.push(n);
+                    }
+                    crew.notice = servers::keep_chosen(&crew.chosen).err();
+                }
+            }
+        });
+    });
+    if r.clicked() {
+        crew.read_servers();
     }
 }
 

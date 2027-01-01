@@ -14,21 +14,27 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as J};
 
+use super::servers::{self, Server};
 use super::Cancel;
 use crate::mcp::settings::new_token;
 
 /// What an agent may look at.
 pub const READ_TOOLS: &[&str] = &["session_info", "get_tree", "get_properties", "get_source", "grep_scripts", "read_output", "screenshot", "frame_shot"];
 
-/// Everything an agent may call. Nothing here opens, saves or uploads files,
-/// or reaches Roblox.
+/// Brings a file into the place, from the folder in [`FILES`] only. For agents
+/// that can put files there: those with a server of the person's.
+pub const IMPORT: &str = "import_asset";
+
+/// Everything an agent may call. Nothing here saves or uploads files or
+/// reaches Roblox, and only [`IMPORT`] opens any.
 pub const AGENT_TOOLS: &[&str] = &[
     "session_info", "get_tree", "get_properties", "get_source", "grep_scripts", "read_output", "screenshot", "frame_shot",
     "run_luau", "set_properties", "set_source", "create_instance", "clone_instance", "delete_instances", "move_instance", "undo", "redo",
-    "play", "stop", "send_input", "set_camera",
+    "play", "stop", "send_input", "set_camera", IMPORT,
 ];
 
 const WORKER: &str = "RUSTUDIO_CREW_WORKER";
+const FILES: &str = "RUSTUDIO_CREW_FILES";
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// In an agent's editor: the key of the editor that started it. Requests
@@ -50,18 +56,37 @@ pub fn follow_starter() {
     });
 }
 
-/// An agent's call as it may run: None when the tool isn't for agents. The
-/// pictures' `path` would write a file anywhere, so it is dropped.
-pub fn agent_args(tool: &str, mut args: J) -> Option<J> {
+/// Where the crew's tools hand over files, in a task's folder.
+pub fn files_folder(dir: &Path) -> PathBuf {
+    dir.join("files")
+}
+
+/// An agent's call as it may run, or why it may not. The pictures' `path`
+/// would write a file anywhere, so it is dropped.
+pub fn agent_args(tool: &str, args: J) -> Result<J, String> {
+    agent_args_in(tool, args, std::env::var_os(FILES).as_deref().map(Path::new))
+}
+
+fn agent_args_in(tool: &str, mut args: J, files: Option<&Path>) -> Result<J, String> {
     if !AGENT_TOOLS.contains(&tool) {
-        return None;
+        return Err(format!("{tool} isn't available to agents"));
+    }
+    if tool == IMPORT {
+        if let Some(f) = args.get("file").filter(|f| !f.is_null()) {
+            let folder = files.and_then(|d| d.canonicalize().ok()).ok_or("There is no folder to import from")?;
+            let file = Path::new(f.as_str().unwrap_or_default());
+            let real = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
+            if !real.starts_with(&folder) {
+                return Err(format!("Only files in {} can be imported: export it there", files.unwrap_or(&folder).display()));
+            }
+        }
     }
     if matches!(tool, "screenshot" | "frame_shot") {
         if let Some(a) = args.as_object_mut() {
             a.remove("path");
         }
     }
-    Some(args)
+    Ok(args)
 }
 
 /// Leaves the tools for agents in a `tools/list` answer.
@@ -105,6 +130,8 @@ impl Worker {
         let (token, key) = (new_token(), new_token());
         let log = std::fs::File::create(dir.join("editor.log")).map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
+        let files = files_folder(dir);
+        std::fs::create_dir_all(&files).map_err(|e| format!("{}: {e}", files.display()))?;
         let mut cmd = Command::new(exe);
         cmd.arg(place)
             .args(["--headless", "--no-ui", "--no-plugins", "--no-addons", "--window", "960x540"])
@@ -115,6 +142,7 @@ impl Worker {
             .env("RUSTUDIO_NO_SESSION", "1")
             .env("RUSTUDIO_HEADLESS_HZ", "30")
             .env(WORKER, &key)
+            .env(FILES, &files)
             .stdin(Stdio::piped())
             .stdout(log)
             .stderr(log2);
@@ -168,14 +196,16 @@ impl Worker {
         self.call("save_place", json!({ "file": file, "copy": true }), Duration::from_secs(120)).map(|_| ())
     }
 
-    /// The `--mcp-config` file that connects an agent to this editor.
-    pub fn mcp_config(&self) -> Result<PathBuf, String> {
+    /// The `--mcp-config` file that connects an agent to this editor and to
+    /// `servers`.
+    pub fn mcp_config(&self, servers: &[Server]) -> Result<PathBuf, String> {
         let file = self.dir.join("connect.json");
-        let config = json!({ "mcpServers": { super::claude::SERVER: {
+        let mut config = json!({ "mcpServers": { super::claude::SERVER: {
             "type": "http",
             "url": format!("http://127.0.0.1:{}/mcp", self.port),
             "headers": { "Authorization": format!("Bearer {}", self.token) },
         } } });
+        servers::add_to(&mut config, servers);
         std::fs::write(&file, config.to_string()).map_err(|e| e.to_string())?;
         Ok(file)
     }
@@ -227,13 +257,29 @@ mod tests {
         }
         assert!(READ_TOOLS.iter().all(|t| AGENT_TOOLS.contains(t)));
         for t in ["save_place", "open_place", "upload_asset", "load_plugin", "insert_model", "record_view", "apply_project", "ui_action", "nope"] {
-            assert!(agent_args(t, json!({})).is_none(), "{t}");
+            assert!(agent_args(t, json!({})).is_err(), "{t}");
         }
-        assert_eq!(agent_args("screenshot", json!({ "path": "C:/x.png" })), Some(json!({})));
-        assert_eq!(agent_args("get_source", json!({ "path": "Workspace.A" })), Some(json!({ "path": "Workspace.A" })));
+        assert_eq!(agent_args("screenshot", json!({ "path": "C:/x.png" })), Ok(json!({})));
+        assert_eq!(agent_args("get_source", json!({ "path": "Workspace.A" })), Ok(json!({ "path": "Workspace.A" })));
         let mut list = json!({ "result": { "tools": crate::mcp::tools::list() } });
         keep_agent_tools(&mut list);
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), AGENT_TOOLS.len());
+    }
+
+    #[test]
+    fn agents_import_from_their_folder_only() {
+        let dir = std::env::temp_dir().join(format!("rodeo-crew-files-{}", std::process::id()));
+        let files = files_folder(&dir);
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("in.glb"), b"x").unwrap();
+        std::fs::write(dir.join("out.glb"), b"x").unwrap();
+        let may = |f: PathBuf| agent_args_in(IMPORT, json!({ "file": f }), Some(&files)).is_ok();
+        assert!(may(files.join("in.glb")));
+        assert!(!may(dir.join("out.glb")));
+        assert!(!may(files.join("..").join("out.glb")));
+        assert!(!may(files.join("none.glb")));
+        assert!(agent_args_in(IMPORT, json!({ "file": files.join("in.glb") }), None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

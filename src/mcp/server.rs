@@ -334,8 +334,8 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
                 #[cfg(not(any(target_os = "ios", target_os = "android")))]
                 let args = if agent {
                     match crate::crew::worker::agent_args(tool, args) {
-                        Some(a) => a,
-                        None => return ToolResult::error(format!("{tool} isn't available to agents")),
+                        Ok(a) => a,
+                        Err(e) => return ToolResult::error(e),
                     }
                 } else {
                     args
