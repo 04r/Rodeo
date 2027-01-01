@@ -93,6 +93,8 @@ pub mod live_drafts;
 pub mod live_scripting;
 pub mod live_sync;
 pub mod mcp;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub mod crew;
 pub mod assistant;
 pub mod generator_panel;
 #[cfg(not(target_arch = "wasm32"))]
@@ -492,7 +494,7 @@ fn rerun_headless() -> Option<i32> {
     let code = match (inner, status.code()) {
         (Some(0), _) => 0,
         (Some(c), _) if c > 128 => {
-            eprintln!("rustudio: the test run was killed by signal {} (inside the headless gamescope)", c - 128);
+            eprintln!("Rodeo: the test run was killed by signal {} (inside the headless gamescope)", c - 128);
             c
         }
         (Some(c), _) => c,
@@ -504,7 +506,7 @@ fn rerun_headless() -> Option<i32> {
             1
         }
         (None, None) => {
-            eprintln!("rustudio: the headless gamescope was killed by a signal before the test run finished");
+            eprintln!("Rodeo: the headless gamescope was killed by a signal before the test run finished");
             1
         }
     };
@@ -652,7 +654,7 @@ pub fn run() -> eframe::Result<()> {
         std::env::consts::ARCH,
     );
     log::info!(
-        "Rustudio {} ({}) on {}/{}",
+        "Rodeo {} ({}) on {}/{}",
         env!("CARGO_PKG_VERSION"),
         option_env!("RUSTUDIO_GIT_SHA")
             .or(option_env!("RUSTUDIO_GIT"))
@@ -849,9 +851,13 @@ pub fn run() -> eframe::Result<()> {
     if let Some(code) = rerun_headless() {
         std::process::exit(code);
     }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    crew::worker::follow_starter();
     // First launch without a Studio install: fetch Studio's built-in content
     // in the background (never in test runs, which must be reproducible).
     let test_run = is_test_run(&std::env::args().collect::<Vec<_>>());
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let test_run = test_run || crew::worker::worker_key().is_some();
     if !test_run {
         rustudio_core::studio_content::spawn_background_install_if_missing();
     }
@@ -1538,10 +1544,10 @@ pub fn run() -> eframe::Result<()> {
         width: 64,
         height: 64,
     };
-    // A playtest window is named for its place; everything else is "rustudio".
+    // A playtest window is named for its place; everything else is "Rodeo".
     let title = match (&open, playtest_only) {
-        (Some(p), true) => p.file_stem().map_or_else(|| "rustudio".to_string(), |s| s.to_string_lossy().into_owned()),
-        _ => "rustudio".to_string(),
+        (Some(p), true) => p.file_stem().map_or_else(|| "Rodeo".to_string(), |s| s.to_string_lossy().into_owned()),
+        _ => "Rodeo".to_string(),
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
@@ -1623,7 +1629,7 @@ pub fn run() -> eframe::Result<()> {
     #[cfg(target_os = "macos")]
     macos::install_open_handler();
     let r = native_loop::run(
-        "rustudio",
+        "Rodeo",
         options,
         Box::new(move |cc: &eframe::CreationContext<'_>| {
             #[cfg(target_os = "macos")]
@@ -1650,6 +1656,6 @@ pub(crate) fn drain_render_thread() {
     let _ = std::panic::catch_unwind(rustudio_render::render_thread::wait);
     let limit = std::time::Duration::from_secs_f32(rustudio_core::mech::GPU_WORKER_EXIT_WAIT_S);
     if !rustudio_render::render_thread::quiesce(limit) {
-        eprintln!("rustudio: a GPU worker was still busy at exit");
+        eprintln!("Rodeo: a GPU worker was still busy at exit");
     }
 }

@@ -97,6 +97,8 @@ pub const PLACEMENTS: &[Placement] = &[
     row("script", "Script", Center, &[], 0.0),
     row("play_client", "Play Client", Center, &[], 0.0),
     row("object_browser", "Object Browser", Center, &[], 0.0),
+    // (a board needs room; its cards show the agents' own views)
+    row("crew", "Crew", Center, &[], 0.0),
     // Right: Explorer above Properties, two groups (not tabbed together).
     row("explorer", "Explorer", Right, &[Above("properties", 0.54)], 0.24),
     row("properties", "Properties", Right, &[Below("explorer", 0.46)], 0.24),
@@ -217,6 +219,7 @@ impl Tab {
             Tab::AssetManager => "asset_manager",
             Tab::FileSync => "file_sync",
             Tab::Assistant => "assistant",
+            Tab::Crew => "crew",
             Tab::Generator => "material_generator",
             Tab::ControllerEmulator => "controller_emulator",
             Tab::Profiler => "microprofiler",
@@ -618,13 +621,13 @@ impl Popped {
             return t.clone();
         }
         if let Some(t) = crate::addons::panel_title_for_tab_key(&self.key) {
-            return format!("{t} — rustudio");
+            return format!("{t} — Rodeo");
         }
         if let Some(t) = crate::plugin_host::widgets_ui::window_title(&self.key) {
             return t;
         }
         let base = self.key.split('-').next().unwrap_or(&self.key);
-        format!("{} — rustudio", placement(base).title)
+        format!("{} — Rodeo", placement(base).title)
     }
     pub fn builder(&self) -> egui::ViewportBuilder {
         let mut b = egui::ViewportBuilder::default()
@@ -1497,7 +1500,7 @@ mod tests {
         p.pop_out(Tab::Script(rbx_dom_weak::types::Ref::new()), [400.0, 300.0], None);
         assert_eq!(p.popped[0].key, "script");
         assert_eq!(p.popped[1].key, "script-2");
-        assert_eq!(p.popped[1].title(), "Script — rustudio");
+        assert_eq!(p.popped[1].title(), "Script — Rodeo");
     }
 }
 

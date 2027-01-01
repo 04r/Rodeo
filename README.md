@@ -1,4 +1,57 @@
 <p align="center">
+  <img src="assets/icons/rodeo-256.png" width="128" alt="Rodeo icon">
+</p>
+
+<h1 align="center">Rodeo</h1>
+
+A fork of [Rustudio](https://github.com/rustudio-org/rustudio), a native editor for Roblox places, with a crew of
+agents built in. Say what you want, approve the plan, and a builder, a scripter and a tester work on it in their own
+copy of your place. Nothing in your place changes until you say so, and one Ctrl+Z takes it back.
+
+Independent open-source project, not made by Roblox or by the Rustudio team. Same license as Rustudio:
+[GPL-3.0](LICENSE).
+
+## Download (Windows)
+
+1. Get `Rodeo-windows-x64.zip` from [Releases](https://github.com/04r/Rodeo/releases/latest) and extract it.
+2. Open `Rodeo.exe`. Windows may warn about an unknown publisher, because the file isn't signed.
+3. For the crew, install [Claude Code](https://claude.com/claude-code) and sign in to your own Claude account. The editor
+   works without it.
+
+If Windows says `MSVCP140.dll` or `VCRUNTIME140.dll` is missing, install Microsoft's
+[Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). This is an early version: work on a copy of your
+place. There are no Mac, Linux or phone downloads of Rodeo yet.
+
+## The crew
+
+Open it with **AI > Crew** or **Window > Crew**. It runs on your own [Claude Code](https://claude.com/claude-code):
+install that and sign in first.
+
+1. Write what you want and press **Make a plan**. The planner looks at a copy of your place and can't change anything.
+2. Pick **Approve, ask before changes**, **Approve and accept edits**, or say what should be different and **Keep planning**.
+3. The builder and the scripter work, then the tester plays the game. What the tester finds goes back to be fixed, twice at most.
+4. You get a list of every change. **Add to my place** merges it as one undo step. Where you changed the same thing
+   meanwhile, your version stays unless you choose the crew's.
+
+The agents get tools for their copy of the place and nothing else: no shell, no files, no Roblox account. Three tasks can work at
+the same time. Tasks end when you close the editor, and work you haven't added by then is gone. Live Team Create
+sessions aren't supported yet.
+
+How it is built: `src/crew` and `crates/rustudio-core/src/merge.rs`.
+
+## What this fork changes
+
+- New: the crew board, the AI ribbon tab, the three-way place merge.
+- Off: Rustudio's update check and its debug report server. Both are for Rustudio's own releases.
+- Windows starts with Vulkan instead of DirectX 12, which compiles every shader again at each start. DirectX 12 is the
+  fallback; **Settings > Graphics Mode > Direct3D11** starts with it.
+- Name, window title and icon.
+
+Everything below is Rustudio's own README.
+
+---
+
+<p align="center">
   <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
 </p>
 

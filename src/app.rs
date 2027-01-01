@@ -81,6 +81,8 @@ pub enum Tab {
     FileSync,
     /// Roblox AI Assistant (Window > AI Assistant, Ctrl+J): src/assistant.
     Assistant,
+    /// The crew board (Window > Crew, AI > Crew): src/crew.
+    Crew,
     /// Roblox AI Generator (Material / 3D Mesh / Procedural / Texture): src/generator_panel.
     Generator,
     /// The Device Simulator's Controller Emulator (src/device_sim/controller.rs):
@@ -120,6 +122,7 @@ impl Tab {
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
             Tab::Assistant => "AI Assistant",
+            Tab::Crew => "Crew",
             Tab::Generator => "Material Generator",
             Tab::ControllerEmulator => "Controller Emulator",
             Tab::Profiler => "MicroProfiler",
@@ -401,6 +404,9 @@ pub struct Editor {
     pub app_suspended_at: Option<Instant>,
     /// Roblox AI Assistant panel and agent loop (src/assistant).
     pub assistant: crate::assistant::Assistant,
+    /// The agent team and its board (src/crew).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub crew: crate::crew::Crew,
     /// Dockable AI Generator panel (Material / 3D Mesh / Procedural / Texture).
     pub generator: crate::generator_panel::GeneratorPanel,
     /// File Sync: a project folder attached to the open place (src/file_sync).
@@ -748,7 +754,7 @@ mod saved_dock_tests {
 fn native_tab_enabled(tab: Tab, ed: &Editor) -> bool {
     use crate::plugin_host::builtin_suite;
     match tab {
-        Tab::Assistant | Tab::Generator => !rustudio_core::rustudio_settings::hide_ai_features(),
+        Tab::Assistant | Tab::Crew | Tab::Generator => !rustudio_core::rustudio_settings::hide_ai_features(),
         Tab::Toolbox => ed.native_tool_loaded(builtin_suite::TOOLBOX_ID),
         Tab::TerrainEditor => ed.native_tool_loaded(builtin_suite::TERRAIN_EDITOR_ID),
         Tab::AssetManager => ed.native_tool_loaded(builtin_suite::ASSET_MANAGER_ID),
@@ -761,7 +767,7 @@ fn strip_disabled_native_tabs(
     panels: &mut crate::panels::Panels,
     ed: &Editor,
 ) {
-    for tab in [Tab::Toolbox, Tab::TerrainEditor, Tab::AssetManager, Tab::Assistant, Tab::Generator] {
+    for tab in [Tab::Toolbox, Tab::TerrainEditor, Tab::AssetManager, Tab::Assistant, Tab::Crew, Tab::Generator] {
         if !native_tab_enabled(tab, ed) {
             panels.take(dock, &tab);
         }
@@ -975,6 +981,8 @@ impl RustudioApp {
             app_suspended: false,
             app_suspended_at: None,
             assistant: Default::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            crew: Default::default(),
             generator: Default::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
@@ -1040,7 +1048,7 @@ impl RustudioApp {
         });
         ed.init_native_plugin_suite();
         ed.info(format!(
-            "rustudio {} ready. Reflection database has {} classes.",
+            "Rodeo {} ready. Reflection database has {} classes.",
             env!("CARGO_PKG_VERSION"),
             doc::db().classes.len()
         ));
@@ -4334,13 +4342,22 @@ impl Editor {
         }
     }
 
+    /// Crew tasks that closing the editor would lose.
+    fn crew_unfinished(&self) -> usize {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        return self.crew.unfinished();
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        0
+    }
+
     /// Asks before throwing away unsaved changes.
     pub fn request(&mut self, action: PendingAction) {
         // On the Start Page no place is open (the background doc is only the
         // placeholder "Untitled place"): never ask to discard it.
         // A live Team Create document asks only for what the server lacks.
+        let crew = matches!(action, PendingAction::Quit | PendingAction::Restart) && self.crew_unfinished() > 0;
         if !self.start.visible
-            && self.leave_check() != crate::cloud_ui::live_status::Leave::Free
+            && (crew || self.leave_check() != crate::cloud_ui::live_status::Leave::Free)
             && self.harness.selftest.is_none()
         {
             self.confirm_discard = Some(action);
@@ -4416,6 +4433,11 @@ impl Editor {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    // (ends the agents and their editors, removes their copies)
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                    {
+                        self.crew = Default::default();
+                    }
                     crate::drain_render_thread();
                     std::process::exit(0)
                 }
@@ -4462,6 +4484,10 @@ impl Editor {
                 .unwrap_or_else(|_| PathBuf::from("rustudio"));
             match std::process::Command::new(&exe).args(&args).spawn() {
                 Ok(_) => {
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                    {
+                        self.crew = Default::default();
+                    }
                     crate::drain_render_thread();
                     std::process::exit(0)
                 }
@@ -4748,7 +4774,27 @@ impl Editor {
             )
         };
         let upload_busy = self.cloud_upload_pending();
+        let crew = if matches!(action, PendingAction::Quit | PendingAction::Restart) { self.crew_unfinished() } else { 0 };
         egui::Modal::new(egui::Id::new("confirm_discard")).show(ctx, |ui| {
+            if crew > 0 {
+                ui.label(RichText::new("Close without the crew's work?").strong());
+                ui.label(match crew {
+                    1 => "A crew task isn't in your place yet. Closing loses it.".to_string(),
+                    n => format!("{n} crew tasks aren't in your place yet. Closing loses them."),
+                });
+                if leave == crate::cloud_ui::live_status::Leave::Free {
+                    ui.horizontal(|ui| {
+                        if ui.button("Close anyway").clicked() {
+                            decided = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            decided = Some(false);
+                        }
+                    });
+                    return;
+                }
+                ui.separator();
+            }
             if let crate::cloud_ui::live_status::Leave::Ask { lacking, note } = &leave {
                 if !note.is_empty() {
                     let (heading, proceed_label) = match &action {
@@ -5102,6 +5148,10 @@ impl TabViewer for Viewer<'_> {
             Tab::AssetManager => self.ed.asset_manager_ui(ui),
             Tab::FileSync => self.ed.file_sync_panel_ui(ui),
             Tab::Assistant => self.ed.assistant_ui(ui),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            Tab::Crew => self.ed.crew_ui(ui),
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+            Tab::Crew => {}
             Tab::Generator => self.ed.generator_panel_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
             Tab::Profiler => {
@@ -6541,7 +6591,12 @@ impl RustudioApp {
     }
 
     fn tick_mcp_between_frames(&mut self, now: Instant) -> Option<Instant> {
-        if self.ed.place_loading() || !self.ed.mcp.is_background_active() {
+        // (the crew works whether or not the MCP server is on)
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        let crew = self.ed.crew.working();
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        let crew = false;
+        if self.ed.place_loading() || !(crew || self.ed.mcp.is_background_active()) {
             return None;
         }
         let ctx = self.egui_ctx.clone()?;
@@ -6558,8 +6613,13 @@ impl RustudioApp {
         if !self.ed.app_suspended || urgent || now >= self.last_mcp_bg_tick + interval {
             self.last_mcp_bg_tick = now;
             self.ed.mcp_tick(&ctx);
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            self.ed.crew_tick(&ctx);
         }
         let has_work = self.ed.mcp.has_urgent_work() || self.ed.mcp.has_work();
+        // (the crew goes on while the window is minimized)
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        let has_work = has_work || self.ed.crew.working();
         if !self.ed.app_suspended {
             return has_work.then(|| now + HIDDEN_MCP_INTERVAL);
         }
@@ -7099,7 +7159,7 @@ impl RustudioApp {
 
         if ctx.input(|i| i.viewport().close_requested())
             && !ed.start.visible
-            && ed.leave_check() != crate::cloud_ui::live_status::Leave::Free
+            && (ed.crew_unfinished() > 0 || ed.leave_check() != crate::cloud_ui::live_status::Leave::Free)
             && ed.harness.run.screenshot.is_none()
             && ed.harness.selftest.is_none()
             && ed.harness.run.bench.is_none()
@@ -7121,7 +7181,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode | Tab::ReShade)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Crew | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode | Tab::ReShade)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -7132,6 +7192,7 @@ impl RustudioApp {
         let hide_ai = rustudio_core::rustudio_settings::hide_ai_features();
         if hide_ai && !self.ed.ui.ai_hidden {
             self.panels.take(&mut self.dock, &Tab::Assistant);
+            self.panels.take(&mut self.dock, &Tab::Crew);
             self.panels.take(&mut self.dock, &Tab::Generator);
             self.ed.hide_ai_tools();
         }
@@ -7192,6 +7253,8 @@ impl RustudioApp {
             }
             ed.mcp_windows(&ctx);
             ed.mcp_tick(&ctx);
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            ed.crew_tick(&ctx);
             #[cfg(not(target_arch = "wasm32"))]
             ed.export_jobs.modal(&ctx, true);
             if ed.harness.run.screenshot.is_some() {
@@ -7636,6 +7699,7 @@ impl RustudioApp {
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
             (Tab::Assistant, "AI Assistant"),
+            (Tab::Crew, "Crew"),
             (Tab::Generator, "Material Generator"),
             (Tab::ControllerEmulator, "Controller Emulator"),
             (Tab::Profiler, "MicroProfiler"),
@@ -8201,6 +8265,8 @@ impl RustudioApp {
         #[cfg(unix)]
         ed.control_tick(&ctx);
         ed.mcp_tick(&ctx);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        ed.crew_tick(&ctx);
         ed.assistant_tick(&ctx);
         ed.edit_audio_tick();
         ed.tick_camera_state();
@@ -8936,12 +9002,12 @@ mod insert_gui_tests {
         );
         let ed = &mut app.ed;
         ed.new_place();
-        assert_eq!(ed.place_caption(""), "Baseplate - Rustudio");
+        assert_eq!(ed.place_caption(""), "Baseplate - Rodeo");
         let ws = ed.game.doc.workspace().unwrap();
         ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
-        assert_eq!(ed.place_caption(""), "• Baseplate - Rustudio");
+        assert_eq!(ed.place_caption(""), "• Baseplate - Rodeo");
         ed.game.doc.mark_saved_at(ed.game.doc.place_revision);
-        assert_eq!(ed.place_caption(""), "Baseplate - Rustudio");
+        assert_eq!(ed.place_caption(""), "Baseplate - Rodeo");
     }
 
     #[test]

@@ -498,16 +498,22 @@ impl Painter {
                     self.add_surface(surface, viewport_id, size).await?;
                     return Ok(());
                 }
+                // (the backend to start with, and the one after it)
                 #[cfg(target_os = "windows")]
-                let can_fallback_windows = self.render_state.is_none()
-                    && wgpu::Backends::from_env().is_none()
-                    && matches!(
-                        &self.config.wgpu_setup,
-                        crate::WgpuSetup::CreateNew(setup)
-                            if setup.instance_descriptor.backends == wgpu::Backends::DX12
-                    );
+                let windows_order = match &self.config.wgpu_setup {
+                    crate::WgpuSetup::CreateNew(setup)
+                        if self.render_state.is_none() && wgpu::Backends::from_env().is_none() =>
+                    {
+                        match setup.instance_descriptor.backends {
+                            wgpu::Backends::DX12 => Some((wgpu::Backends::DX12, wgpu::Backends::VULKAN)),
+                            wgpu::Backends::VULKAN => Some((wgpu::Backends::VULKAN, wgpu::Backends::DX12)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
                 #[cfg(target_os = "windows")]
-                if can_fallback_windows {
+                if let Some((first, second)) = windows_order {
                     let force_fallback = matches!(
                         std::env::var("WGPU_FORCE_FALLBACK_ADAPTER").ok().as_deref(),
                         Some("1" | "true")
@@ -517,14 +523,14 @@ impl Painter {
                         self.add_surface(surface, viewport_id, size).await?;
                         return Ok(());
                     }
-                    // 1. DX12 hardware GPU (avoids eager WGL 256 KiB thread stack overflow
-                    //    on Windows 11 and broken third-party implicit Vulkan layers).
+                    // 1. and 2. Vulkan and DX12 on a hardware GPU, never both at once
+                    //    (and no eager WGL: its 256 KiB thread stack overflows on Windows 11).
                     match self
                         .try_windows_backend(
                             viewport_id,
                             &window,
                             size,
-                            wgpu::Backends::DX12,
+                            first,
                             false,
                             true,
                         )
@@ -533,16 +539,15 @@ impl Painter {
                         Ok(()) => return Ok(()),
                         Err(err) => log::warn!(
                             target: "rustudio::gpu",
-                            "Windows DX12 hardware init failed ({err}); trying Vulkan"
+                            "Windows {first:?} hardware init failed ({err}); trying {second:?}"
                         ),
                     }
-                    // 2. Vulkan hardware GPU.
                     match self
                         .try_windows_backend(
                             viewport_id,
                             &window,
                             size,
-                            wgpu::Backends::VULKAN,
+                            second,
                             true,
                             true,
                         )
@@ -551,7 +556,7 @@ impl Painter {
                         Ok(()) => return Ok(()),
                         Err(err) => log::warn!(
                             target: "rustudio::gpu",
-                            "Windows Vulkan hardware init failed ({err}); trying OpenGL"
+                            "Windows {second:?} hardware init failed ({err}); trying OpenGL"
                         ),
                     }
                     // 3. OpenGL hardware GPU (e.g. legacy Intel HD 4600 without DX12/Vulkan).

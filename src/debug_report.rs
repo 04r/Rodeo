@@ -25,7 +25,9 @@ use rustudio_core::log::Level;
 use rustudio_core::time::Instant;
 use rustudio_engine::theme;
 
-pub const DEFAULT_DEBUG_REPORT_URL: &str = "https://web.rustudio.org/__debug_log";
+/// None: Rustudio's own server is for reports on Rustudio, not on this fork.
+/// Reports can be copied or saved, and sent where RUSTUDIO_DEBUG_REPORT_URL says.
+pub const DEFAULT_DEBUG_REPORT_URL: &str = "";
 #[cfg(not(target_arch = "wasm32"))]
 const SEND_BATCH_MAX_BYTES: usize = 56 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
@@ -581,9 +583,9 @@ impl DebugReportDialog {
         }
         let count = self.unseen_crashes.len();
         let label = if count == 1 {
-            "Rustudio crashed in the previous session."
+            "Rodeo crashed in the previous session."
         } else {
-            "Rustudio crashed in a previous session."
+            "Rodeo crashed in a previous session."
         };
         egui::Area::new(egui::Id::new("rustudio_crash_notice"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 56.0))
@@ -751,7 +753,7 @@ impl DebugReportDialog {
         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
             ui.label(
                 RichText::new(
-                    "Nothing is uploaded automatically. Clicking Send Report uploads the scrubbed diagnostic snapshot below and gives you a short Report ID to share.",
+                    "Nothing is uploaded. Copy or save the scrubbed diagnostic snapshot below to share it.",
                 )
                 .size(12.0)
                 .color(theme::text_dim()),
@@ -862,7 +864,7 @@ impl DebugReportDialog {
                     RichText::new(if sending { "Sending…" } else { "Send Report" }).strong().color(theme::text_on(theme::accent())),
                 )
                 .fill(theme::accent());
-                if ui.add_enabled(!sending, send_btn).clicked() {
+                if !debug_report_url().is_empty() && ui.add_enabled(!sending, send_btn).clicked() {
                     let crash_opt = self.include_crash.then_some(self.latest_crash.as_ref()).flatten();
                     let report_id = core_log::generate_report_id(&self.tag);
                     let payload = build_desktop_report(&report_id, &self.note, output, crash_opt);
@@ -927,7 +929,7 @@ impl DebugReportDialog {
                         core_log::generate_report_id(&self.tag)
                     };
                     let payload = build_desktop_report(&sid, &self.note, output, crash_opt);
-                    crate::android_bridge::share_text(&format!("Rustudio Debug Report ({sid})"), &payload);
+                    crate::android_bridge::share_text(&format!("Rodeo Debug Report ({sid})"), &payload);
                     copied_feedback = Some(format!("Opened share sheet ({} bytes)", payload.len()));
                 }
 

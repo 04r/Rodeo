@@ -325,8 +325,29 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
                 })
                 .unwrap_or_else(|| "client".into());
             let info = shared.lock().unwrap().info.clone();
-            let mut call = |tool: &str, args: J| call_editor(tx, shared, tool, args, &client);
-            let reply = handle_message(&msg, &info, &mut call);
+            // In an agent's editor everyone but its starter gets the agents' tools only.
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            let agent = crate::crew::worker::worker_key().is_some_and(|k| req.header("x-crew-key") != Some(k));
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let agent = false;
+            let mut call = |tool: &str, args: J| {
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                let args = if agent {
+                    match crate::crew::worker::agent_args(tool, args) {
+                        Some(a) => a,
+                        None => return ToolResult::error(format!("{tool} isn't available to agents")),
+                    }
+                } else {
+                    args
+                };
+                call_editor(tx, shared, tool, args, &client)
+            };
+            #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_mut))]
+            let mut reply = handle_message(&msg, &info, &mut call);
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            if let (true, Some(r)) = (agent, reply.response.as_mut()) {
+                crate::crew::worker::keep_agent_tools(r);
+            }
             let mut headers = vec![("Content-Type", "application/json".to_string())];
             if let Some(name) = reply.initialized {
                 let id = super::settings::new_token();

@@ -1308,7 +1308,7 @@ impl Editor {
                 chosen = Some("exit".into());
             }
             if !crate::editor_chrome::native_frame() {
-                crate::window_chrome::caption(ui, rect, "Rustudio");
+                crate::window_chrome::caption(ui, rect, "Rodeo");
             }
         });
         match chosen.as_deref() {
@@ -1475,7 +1475,7 @@ impl Editor {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(10.0);
             crate::icons::logo(ui, 40.0);
-            ui.label(RichText::new("Rustudio").size(22.0).strong().color(theme::text()));
+            ui.label(RichText::new("Rodeo").size(22.0).strong().color(theme::text()));
         });
         ui.add_space(11.0);
         let btn_h = if touch { 38.0 } else { 34.0 };
@@ -1636,7 +1636,7 @@ impl Editor {
             });
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(
-                RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
+                RichText::new(format!("Rodeo {}, based on Rustudio", env!("CARGO_PKG_VERSION")))
                     .small()
                     .color(theme::text_dim()),
             );

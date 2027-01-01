@@ -372,13 +372,15 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             }
             #[cfg(target_os = "windows")]
             if egui_wgpu::wgpu::Backends::from_env().is_none() {
-                // Start with a DX12-only instance on Windows so `wgpu::Instance::new()`
+                // Start with a Vulkan-only instance on Windows so `wgpu::Instance::new()`
                 // never eagerly initializes OpenGL/WGL (whose `wgpu-hal WGL Instance
                 // Thread` uses a 256 KiB stack that overflows on Windows 11 with modern
-                // OpenGL ICDs / overlay hooks) or broken third-party implicit Vulkan
-                // layers. `egui_wgpu::winit` lazily falls back to Vulkan, OpenGL, and
-                // finally DX12 WARP when DX12 has no usable hardware GPU.
-                setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::DX12;
+                // OpenGL ICDs / overlay hooks). Vulkan before DX12: DX12 compiles every
+                // shader again at each start (40 s on an RTX 3060 Ti, and again for every
+                // agent's editor), Vulkan keeps them (rustudio_render::pipeline_cache).
+                // `egui_wgpu::winit` lazily falls back to DX12, OpenGL, and finally DX12
+                // WARP. Settings > Graphics Mode > Direct3D11 starts with DX12.
+                setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::VULKAN;
             }
             let descriptor = setup.device_descriptor.clone();
             // A real GPU before a software one, a native API before
@@ -534,13 +536,13 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_defaults_to_dx12_without_eager_gl() {
+    fn windows_defaults_to_vulkan_without_eager_gl() {
         if egui_wgpu::wgpu::Backends::from_env().is_some() {
             return;
         }
         let egui_wgpu::WgpuSetup::CreateNew(setup) = super::wgpu_options(false).wgpu_setup else {
             panic!("the player creates its own GPU instance");
         };
-        assert_eq!(setup.instance_descriptor.backends, egui_wgpu::wgpu::Backends::DX12);
+        assert_eq!(setup.instance_descriptor.backends, egui_wgpu::wgpu::Backends::VULKAN);
     }
 }

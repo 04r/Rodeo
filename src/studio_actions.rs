@@ -257,7 +257,9 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "beta_features" | "studio_settings" | "import_studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
+            "about" | "exit" | "beta_features" | "studio_settings" | "import_studio_settings" | "debug_report" | "setup_screen" => (true, None),
+            // This fork has no release feed of its own (src/update.rs).
+            "check_updates" => (std::env::var_os("RUSTUDIO_UPDATE_URL").is_some(), None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
@@ -491,6 +493,9 @@ impl Editor {
             "panel_reshade" => (true, open("ReShade Effects")),
             a if a.starts_with("open_script:") || a.starts_with("bytecode_mode:") => (true, None),
             "panel_assistant" => (true, open("AI Assistant")),
+            "panel_crew" => (true, open("Crew")),
+            "crew_new" => (true, None),
+            "mcp_panel" => (true, Some(self.mcp.panel_open)),
             "panel_generator" | "material_generator" => (true, open("Material Generator")),
             "generate_mesh" => (true, Some(self.generator.mesh_popover_open)),
             "generate_texture" => (true, Some(self.generator.tex_popover_open)),
@@ -1267,6 +1272,13 @@ impl Editor {
                 self.bytecode_panel.selected_fn = None;
             }
             "panel_assistant" => self.ui.panel_requests.push((Tab::Assistant, None)),
+            "panel_crew" => self.ui.panel_requests.push((Tab::Crew, None)),
+            "crew_new" => {
+                self.ui.panel_requests.push((Tab::Crew, Some(true)));
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                self.crew.focus();
+            }
+            "mcp_panel" => self.mcp.panel_open = !self.mcp.panel_open,
             "panel_generator" => self.ui.panel_requests.push((Tab::Generator, None)),
             "material_generator" => {
                 self.open_generator_tab(crate::generator_panel::GeneratorTab::Material);
@@ -1574,14 +1586,14 @@ impl Editor {
         if self.start.visible {
             if let Some(j) = self.cloud.join.as_ref().filter(|j| j.error.is_none()) {
                 let target = if j.name.is_empty() { format!("Place {}", j.place) } else { j.name.clone() };
-                return format!("Opening {target}… - Rustudio");
+                return format!("Opening {target}… - Rodeo");
             }
-            return "Rustudio".into();
+            return "Rodeo".into();
         }
         let doc = &self.game.doc;
         let name = if doc.title.is_empty() { "Untitled" } else { &doc.title };
         let dirty = if doc.dirty() { "• " } else { "" };
-        format!("{dirty}{name}{details} - Rustudio")
+        format!("{dirty}{name}{details} - Rodeo")
     }
 
     /// The menu bar: Studio's menus in Studio's order.
@@ -2090,7 +2102,7 @@ impl Editor {
         let mut open = true;
         let mut close_clicked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let win_w = (ctx.content_rect().width() - 24.0).clamp(280.0, 380.0);
-        egui::Window::new("About rustudio")
+        egui::Window::new("About Rodeo")
             .id(egui::Id::new("about_rustudio_modal"))
             .open(&mut open)
             .collapsible(false)
@@ -2115,7 +2127,7 @@ impl Editor {
                     let title_font = egui::FontId::proportional(20.0);
                     let pill_font = egui::FontId::proportional(11.5);
                     let title_w = ui.fonts_mut(|f| {
-                        f.layout_no_wrap("rustudio".into(), title_font.clone(), theme::text())
+                        f.layout_no_wrap("Rodeo".into(), title_font.clone(), theme::text())
                             .size()
                             .x
                     });
@@ -2129,7 +2141,7 @@ impl Editor {
                     ui.horizontal(|ui| {
                         ui.add_space(lead);
                         ui.label(
-                            RichText::new("rustudio")
+                            RichText::new("Rodeo")
                                 .size(20.0)
                                 .strong()
                                 .color(theme::text()),
@@ -2157,7 +2169,7 @@ impl Editor {
 
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("A native editor for Roblox places.")
+                        RichText::new("A native editor for Roblox places, with a crew of agents.")
                             .size(13.0)
                             .color(theme::text()),
                     );
@@ -2181,6 +2193,10 @@ impl Editor {
                             .num_columns(2)
                             .spacing([14.0, 6.0])
                             .show(ui, |ui| {
+                                ui.label(RichText::new("Based on").small().strong().color(theme::text_dim()));
+                                ui.hyperlink_to(RichText::new("Rustudio (GPL-3.0), changed in this version").small(), "https://github.com/rustudio-org/rustudio");
+                                ui.end_row();
+
                                 ui.label(RichText::new("Icons").small().strong().color(theme::text_dim()));
                                 ui.label(RichText::new("Tabler Icons (MIT License)").small().color(theme::text()));
                                 ui.end_row();

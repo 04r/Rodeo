@@ -318,7 +318,7 @@ fn measure_ribbon_tabs(
     let mut custom_widths = Vec::with_capacity(custom_tabs.len());
     let mut tabs_only = 0.0_f32;
     let mut count = 0usize;
-    for t in RibbonTab::ALL {
+    for t in RibbonTab::shown() {
         let tw = ui
             .painter()
             .layout_no_wrap(t.label().into(), font.clone(), theme::text())
@@ -663,7 +663,7 @@ impl Editor {
                 ui.set_min_width(116.0);
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                 let font = egui::FontId::proportional(13.0);
-                for (i, t) in RibbonTab::ALL.into_iter().enumerate() {
+                for (i, t) in RibbonTab::shown().enumerate() {
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(116.0, 26.0), Sense::click());
                     let active = self.ui.active_custom_tab.is_none() && self.ui.tab == t;
                     let bg = if active {
@@ -920,7 +920,7 @@ impl Editor {
             if mode.is_none() && resp.clicked() {
                 self.start_run(self.ui.run_type);
             }
-            let resp = top_icon(ui, "player-pause-filled", theme::text(), false).on_hover_text("Pause: not in rustudio yet");
+            let resp = top_icon(ui, "player-pause-filled", theme::text(), false).on_hover_text("Pause: not in Rodeo yet");
             self.ui_rects.insert("test.pause", resp.rect);
             let stop_tip = if self.game.is_multi_window() {
                 "Stop Server & close all Client windows (Shift+F5)"
@@ -1441,7 +1441,7 @@ impl Editor {
     }
 
     fn extra_controls(&mut self, ui: &mut egui::Ui, compact_collab: bool, compact_extras: bool) {
-        top_icon(ui, "bell", theme::text(), false).on_hover_text("Notifications: not in rustudio yet");
+        top_icon(ui, "bell", theme::text(), false).on_hover_text("Notifications: not in Rodeo yet");
         let tc = match (&self.game.doc.cloud, &self.cloud.status) {
             (Some(o), Some((u, s))) if *u == o.universe_id => s.describe(),
             _ => "Open Collaborate & Live Collaborators".into(),
@@ -1455,7 +1455,7 @@ impl Editor {
         if users_resp.clicked() {
             self.cloud.live_collaborators_open = true;
         }
-        top_icon(ui, "share", theme::text(), false).on_hover_text("Share: not in rustudio yet");
+        top_icon(ui, "share", theme::text(), false).on_hover_text("Share: not in Rodeo yet");
         if compact_collab {
             let (cr, cresp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
             let bg = if self.cloud.live_collaborators_open {
@@ -1836,6 +1836,24 @@ impl Editor {
                     let bc = self.ui.panels_open.contains("Bytecode");
                     self.rb(ui, "binary", "Bytecode", "panel_bytecode", bc, a);
                 }
+                RibbonTab::Ai => {
+                    let on = |ed: &Self, a: &str| ed.action_state(a).1 == Some(true);
+                    let c = on(self, "panel_crew");
+                    self.rb(ui, "layout-kanban", "Crew", "panel_crew", c, a);
+                    self.rb(ui, "plus", "New Task", "crew_new", false, a);
+                    divider(ui);
+                    let c = on(self, "panel_assistant");
+                    self.rb(ui, "sparkles", "Assistant", "panel_assistant", c, a);
+                    let c = on(self, "material_generator");
+                    self.rb(ui, "palette", "Materials", "material_generator", c, a);
+                    let c = on(self, "generate_mesh");
+                    self.rb(ui, "cube", "Mesh", "generate_mesh", c, a);
+                    let c = on(self, "generate_texture");
+                    self.rb(ui, "photo", "Texture", "generate_texture", c, a);
+                    divider(ui);
+                    let c = self.mcp.panel_open;
+                    self.rb(ui, "plug-connected", "Connect", "mcp_panel", c, a);
+                }
                 // Only plugin toolbars, as Studio's (Manage Plugins and
                 // Plugins Folder are in the Plugins menu): src/plugin_host/ui_ribbon.rs.
                 RibbonTab::Plugins => self.plugins_ribbon(ui),
@@ -1848,6 +1866,7 @@ impl Editor {
                 RibbonTab::Avatar => "avatar",
                 RibbonTab::Ui => "ui",
                 RibbonTab::Script => "script",
+                RibbonTab::Ai => "ai",
                 RibbonTab::Plugins => "plugins",
             };
             let addon_btns = self.ui.addon_host.toolbar_buttons_for_tab(tab_key);
@@ -2123,7 +2142,7 @@ impl Editor {
     }
 
     /// Hover tooltip explaining why a ribbon button is currently disabled.
-    /// Only truly unimplemented actions say "not in rustudio yet"; implemented
+    /// Only truly unimplemented actions say "not in Rodeo yet"; implemented
     /// buttons explain the actual reason (selection, Play mode, viewport focus,
     /// or plugin availability).
     pub(crate) fn disabled_ribbon_tooltip(&self, action: &str, label: &str) -> String {
@@ -2281,7 +2300,7 @@ impl Editor {
                     format!("{label}: unavailable right now")
                 }
             }
-            _ => format!("{label}: not in rustudio yet"),
+            _ => format!("{label}: not in Rodeo yet"),
         }
     }
 
@@ -3313,12 +3332,12 @@ mod tests {
         for (action, label) in implemented {
             let tip = ed.disabled_ribbon_tooltip(action, label);
             assert!(
-                !tip.contains("not in rustudio yet"),
-                "implemented action {action:?} must not say 'not in rustudio yet', got: {tip:?}"
+                !tip.contains("not in Rodeo yet"),
+                "implemented action {action:?} must not say 'not in Rodeo yet', got: {tip:?}"
             );
         }
 
-        // Genuinely unimplemented buttons still report "not in rustudio yet".
+        // Genuinely unimplemented buttons still report "not in Rodeo yet".
         for (action, label) in [
             ("texture_tool", "Texture"),
             ("graph_editor", "Graph Editor"),
@@ -3326,8 +3345,8 @@ mod tests {
         ] {
             let tip = ed.disabled_ribbon_tooltip(action, label);
             assert!(
-                tip.contains("not in rustudio yet"),
-                "unimplemented action {action:?} should say 'not in rustudio yet', got: {tip:?}"
+                tip.contains("not in Rodeo yet"),
+                "unimplemented action {action:?} should say 'not in Rodeo yet', got: {tip:?}"
             );
         }
     }

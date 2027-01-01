@@ -46,6 +46,7 @@ pub enum SavedTab {
     AssetManager,
     FileSync,
     Assistant,
+    Crew,
     Generator,
     Profiler,
     /// A dockable programmable addon panel keyed by `"{addon_id}:{panel_id}"`.
@@ -68,6 +69,7 @@ impl SavedTab {
             Tab::AssetManager => SavedTab::AssetManager,
             Tab::FileSync => SavedTab::FileSync,
             Tab::Assistant => SavedTab::Assistant,
+            Tab::Crew => SavedTab::Crew,
             Tab::Generator => SavedTab::Generator,
             Tab::Profiler => SavedTab::Profiler,
             Tab::Addon(id) => SavedTab::Addon((*id).to_string()),
@@ -95,6 +97,7 @@ impl SavedTab {
             SavedTab::AssetManager => Tab::AssetManager,
             SavedTab::FileSync => Tab::FileSync,
             SavedTab::Assistant => Tab::Assistant,
+            SavedTab::Crew => Tab::Crew,
             SavedTab::Generator => Tab::Generator,
             SavedTab::Profiler => Tab::Profiler,
             SavedTab::Addon(id) => Tab::Addon(crate::addons::intern_panel_id(id)),
@@ -271,7 +274,7 @@ pub fn load() -> Option<Layout> {
         Ok(l) if l.version == VERSION => Some(l),
         Ok(_) => None,
         Err(e) => {
-            eprintln!("rustudio: ignoring {}: {e}", path().display());
+            eprintln!("Rodeo: ignoring {}: {e}", path().display());
             None
         }
     }

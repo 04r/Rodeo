@@ -139,7 +139,8 @@ impl Updater {
     pub fn start() -> Self {
         let stage = Arc::new(Mutex::new(Stage::Checking { manual: false }));
         // RUSTUDIO_NO_UPDATE_CHECK / RUSTUDIO_UI_SHOTS, or the rustudio option.
-        let off = cfg!(target_os = "ios") || !rustudio_core::rustudio_settings::update_check();
+        // This fork has no releases of its own: Rustudio's would replace it.
+        let off = !has_feed() || !rustudio_core::rustudio_settings::update_check();
         if off {
             *stage.lock().unwrap() = Stage::Current;
         } else {
@@ -151,7 +152,7 @@ impl Updater {
     /// Manually checks for an update right now, clearing any active snooze and
     /// displaying checking / up-to-date / error feedback.
     pub fn check_now(&mut self) {
-        if cfg!(target_os = "ios") {
+        if !has_feed() {
             return;
         }
         self.hidden = false;
@@ -228,7 +229,7 @@ impl Updater {
                         // Header: logo, title and subtitle, close.
                         let (title, subtitle) = match &stage {
                             Stage::Checking { .. } => ("Checking for updates…".to_string(), format!("Current version {ours}")),
-                            Stage::UpToDate(_) => ("You're up to date".to_string(), format!("Rustudio {ours} is the latest build.")),
+                            Stage::UpToDate(_) => ("You're up to date".to_string(), format!("Rodeo {ours} is the latest build.")),
                             Stage::Available(r) => {
                                 let sub = if r.version_code > 0 && r.version == ours {
                                     format!("{ours} (build {})", r.version_code)
@@ -247,7 +248,7 @@ impl Updater {
                                 if cfg!(target_os = "android") {
                                     format!("Confirm Android's prompt to install {}.", r.version)
                                 } else {
-                                    format!("{} starts when rustudio restarts.", r.version)
+                                    format!("{} starts when Rodeo restarts.", r.version)
                                 },
                             ),
                             Stage::Failed(..) => ("Update failed".to_string(), "Nothing was changed.".to_string()),
@@ -578,6 +579,11 @@ fn asset_suffix() -> Option<&'static str> {
     }
 }
 
+/// Whether there is a release feed to ask.
+pub fn has_feed() -> bool {
+    std::env::var_os("RUSTUDIO_UPDATE_URL").is_some()
+}
+
 fn check() -> Result<Option<Release>, String> {
     #[cfg(target_os = "android")]
     {
@@ -721,14 +727,14 @@ fn snooze() {
 /// The folder whose contents an update replaces: the `.app` bundle on macOS,
 /// else the executable's folder.
 fn install_root() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| format!("can't find rustudio's own file: {e}"))?;
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| format!("can't find Rodeo's own file: {e}"))?;
     if cfg!(target_os = "macos") {
         exe.ancestors()
             .find(|p| p.extension().is_some_and(|x| x == "app"))
             .map(Path::to_path_buf)
-            .ok_or_else(|| "rustudio isn't running from an .app bundle".into())
+            .ok_or_else(|| "Rodeo isn't running from an .app bundle".into())
     } else {
-        exe.parent().map(Path::to_path_buf).ok_or_else(|| "rustudio's folder is unknown".into())
+        exe.parent().map(Path::to_path_buf).ok_or_else(|| "Rodeo's folder is unknown".into())
     }
 }
 

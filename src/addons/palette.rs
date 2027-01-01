@@ -153,6 +153,12 @@ const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
         editor_action: false,
     },
     BuiltinPaletteSpec {
+        id: "panel_crew",
+        title: "Panel: Crew",
+        description: "Toggle the crew board: agents that build, script and test",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
         id: "panel_assistant",
         title: "Panel: AI Assistant",
         description: "Toggle the AI Assistant panel",

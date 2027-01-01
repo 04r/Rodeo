@@ -2187,6 +2187,12 @@ impl mlua::UserData for LSecret {
 }
 
 fn http_enabled_check(lua: &Lua, hs: Ref) -> mlua::Result<()> {
+    // An agent's editor (src/crew/worker.rs) never reaches the web: text in a
+    // place could otherwise talk the agent into sending the place somewhere.
+    static AGENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *AGENT.get_or_init(|| std::env::var_os("RUSTUDIO_CREW_WORKER").is_some()) {
+        return Err(rt_err("HTTP requests are off in the crew's copy of the place"));
+    }
     let on = matches!(world(lua)?.d().prop(hs, "HttpEnabled"), Some(Variant::Bool(true)));
     // Plugins reach the web with HttpEnabled off (measured in Studio: a local
     // plugin's GetAsync / RequestAsync worked, no prompt).

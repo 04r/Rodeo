@@ -23,18 +23,27 @@ pub enum RibbonTab {
     Avatar,
     Ui,
     Script,
+    Ai,
     Plugins,
 }
 
 impl RibbonTab {
-    pub const ALL: [RibbonTab; 6] = [
+    pub const ALL: [RibbonTab; 7] = [
         RibbonTab::Home,
         RibbonTab::Model,
         RibbonTab::Avatar,
         RibbonTab::Ui,
         RibbonTab::Script,
+        RibbonTab::Ai,
         RibbonTab::Plugins,
     ];
+
+    /// The tabs there are: no AI tab when AI features are hidden.
+    pub fn shown() -> impl Iterator<Item = RibbonTab> {
+        let hide = rustudio_core::rustudio_settings::hide_ai_features();
+        Self::ALL.into_iter().filter(move |t| !(hide && *t == RibbonTab::Ai))
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             RibbonTab::Home => "Home",
@@ -42,6 +51,7 @@ impl RibbonTab {
             RibbonTab::Avatar => "Avatar",
             RibbonTab::Ui => "UI",
             RibbonTab::Script => "Script",
+            RibbonTab::Ai => "AI",
             RibbonTab::Plugins => "Plugins",
         }
     }
@@ -487,8 +497,8 @@ pub const FILE: &[M] = &[
     S,
     I("Open Auto Saves", "", "auto_saves"),
     S,
-    I("About rustudio", "", "about"),
-    I("Restart rustudio", "", "restart"),
+    I("About Rodeo", "", "about"),
+    I("Restart Rodeo", "", "restart"),
     S,
     I("Exit", "", "exit"),
 ];
@@ -622,6 +632,7 @@ pub const TEST: &[M] = &[
 ];
 
 pub const WINDOW: &[M] = &[
+    I("Crew", "", "panel_crew"),
     I("AI Assistant", "Ctrl+J", "panel_assistant"),
     I("Toolbox", "", "toolbox"),
     I("File Sync", "", "file_sync"),
@@ -796,6 +807,7 @@ pub fn tab_rect_key(t: RibbonTab) -> &'static str {
         RibbonTab::Avatar => "tab.Avatar",
         RibbonTab::Ui => "tab.UI",
         RibbonTab::Script => "tab.Script",
+        RibbonTab::Ai => "tab.AI",
         RibbonTab::Plugins => "tab.Plugins",
     }
 }
@@ -811,7 +823,7 @@ pub fn run_type_key(t: RunType) -> &'static str {
 
 /// The same action IDs feed menus, the palette, and user-remappable shortcuts.
 pub(crate) fn is_ai_action(action: &str) -> bool {
-    matches!(action, "panel_assistant" | "panel_generator" | "material_generator"
+    matches!(action, "panel_crew" | "crew_new" | "panel_assistant" | "panel_generator" | "material_generator"
         | "generate_mesh" | "generate_texture")
 }
 
